@@ -8,6 +8,8 @@ import { ICS, RESOURCE, TINY_PNG, render } from "./fixtures/sample";
 /** window.json as the stand-in backend holds it, by file name. */
 const files: Record<string, string> = {};
 const windowFile = () => files["window.json"] ?? "";
+/** The folder the picker answers with (null: the person cancelled). */
+let pickedFolder: string | null = null;
 
 type Answers = Record<string, (params: any) => unknown>;
 
@@ -32,6 +34,11 @@ function backend(log: { method: string; params: any }[], resource: Record<string
         if (method === "reader.render") return { result: { nativeRender: render(params?.options?.allowRemoteImages === true) } };
         if (method === "public.image") return { result: { data: TINY_PNG } };
         if (method === "public.unsubscribe") return { result: { status: 200 } };
+        if (method === "mail.exportEml") {
+          const filename = String(params?.suggestedName ?? "message") + ".eml";
+          const directory = String(params?.directory ?? "/home/jane/Downloads/");
+          return { result: { path: directory + filename, filename, directory, bytes: 12 } };
+        }
         return { result: null };
       },
       "Backend.nextEvent": () => null,
@@ -44,13 +51,20 @@ function backend(log: { method: string; params: any }[], resource: Record<string
       "Backend.writeConfig": (name: string, text: string) => {
         files[name] = text;
       },
+      // E4's two desktop capabilities: no dialog here, just the answer.
+      "pickExportFolder": () => pickedFolder,
+      "openExportFolder": () => undefined,
     },
   };
 }
 
-async function openReader(storage: Record<string, string> = {}, resource: Record<string, unknown> = RESOURCE, answers: Answers = {}, windowJson?: string) {
+type Chrome = { height?: number; platform?: "linux" | "macos" };
+
+async function openReader(storage: Record<string, string> = {}, resource: Record<string, unknown> = RESOURCE, answers: Answers = {}, windowJson?: string, chrome: Chrome = {}) {
   const log: { method: string; params: any }[] = [];
-  const app = await open("./testing/ReaderHarness.tsx", { modules: backend(log, resource, answers, windowJson), width: 900, height: 760, platform: "linux", storage });
+  const app = await open("./testing/ReaderHarness.tsx", {
+    modules: backend(log, resource, answers, windowJson), width: 900, height: chrome.height ?? 760, platform: chrome.platform ?? "linux", storage,
+  });
   await app.waitFor("text:Quarterly report");
   return { app, log };
 }
@@ -291,4 +305,49 @@ test("at 100% the bar shows no zoom; a zoomed-in body shows its percentage", asy
   await app.waitFor("id:reader-zoom");
   expect(app.shows("text:125%")).toBe(true);
   expect(app.spanStyle("text:Reading body").fontSize).toBe(19);
+});
+
+test("Save as .eml saves the open IMAP message to Downloads", async () => {
+  pickedFolder = null;
+  const { app, log } = await openReader({ "harness.provider": "imap" });
+  await app.waitFor("id:reader-save-eml");
+  // The wide bar, with an accessible name and its shortcut in the tooltip.
+  expect(app.shows("label:Save as .eml")).toBe(true);
+  expect(app.shows("id:reader-more")).toBe(false);
+  await app.press("id:reader-save-eml");
+  await app.waitUntil(() => log.some((r) => r.method === "mail.exportEml"));
+  const exported = log.find((r) => r.method === "mail.exportEml")!;
+  expect(exported.params).toEqual({ account: "jane@example.com", id: "m1", suggestedName: "Quarterly report" });
+  // Downloads is the backend's default: no folder dialog, no directory param.
+  expect("directory" in exported.params).toBe(false);
+  expect(log.some((r) => r.method === "mail.exportEml")).toBe(true);
+});
+
+test("the compact bar keeps Save as .eml for a pane too narrow for the whole bar", async () => {
+  pickedFolder = null;
+  // A 460pt reader pane in the 900pt window: the compact bar, as a side pane takes.
+  const { app, log } = await openReader({ "harness.provider": "imap", "harness.pane": "460" });
+  await app.waitFor("id:reader-more");
+  await app.waitFor("id:reader-save-eml");
+  await app.press("id:reader-save-eml");
+  await app.waitUntil(() => log.some((r) => r.method === "mail.exportEml"));
+  expect(log.find((r) => r.method === "mail.exportEml")!.params).toEqual({
+    account: "jane@example.com", id: "m1", suggestedName: "Quarterly report",
+  });
+});
+
+test("Save as .eml is not offered for a mailbox or desktop that cannot serve it", async () => {
+  // Gmail (the harness default) serves no exact bytes.
+  const gmail = await openReader();
+  expect(gmail.app.shows("id:reader-save-eml")).toBe(false);
+  expect(gmail.app.shows("label:Save as .eml")).toBe(false);
+  // Microsoft 365 is Graph, which this slice does not export.
+  const m365 = await openReader({ "harness.provider": "m365" }, RESOURCE, {
+    "m365.verify": () => ({ ok: true, email: "jane@example.com", roles: {}, refusals: {} }),
+  });
+  expect(m365.app.shows("id:reader-save-eml")).toBe(false);
+  // IMAP on a desktop that cannot write the file: hidden, never pretended.
+  const mac = await openReader({ "harness.provider": "imap" }, RESOURCE, {}, undefined, { platform: "macos" });
+  expect(mac.app.shows("id:reader-save-eml")).toBe(false);
+  expect(mac.log.some((r) => r.method === "mail.exportEml")).toBe(false);
 });

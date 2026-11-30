@@ -29,6 +29,8 @@ import { ImageViewer, openViewer } from "./ImageViewer";
 import { readerPrefs } from "./prefs";
 import { registerReaderAssistant, useEventSuggestions } from "./assistant";
 import { reader, useReader } from "./store";
+import { canSaveAsEml, exportPlatformWritable, refuseExportPlatform } from "../../mail/export/entry";
+import { exportMessage } from "../../mail/export/message";
 
 export { reader } from "./store";
 export { readerPrefs } from "./prefs";
@@ -60,6 +62,25 @@ function confirmLink(target: string): Promise<boolean> {
     description: target,
     actionLabel: "Open link",
   });
+}
+
+/**
+ * Saves the open conversation member as `.eml` — the member the reader shows,
+ * not the representative row the list collapsed it into. A desktop that cannot
+ * write files is refused here, before any request; the mailbox's own refusal
+ * (no exact bytes) is E5's, and it also asks nothing of the backend.
+ */
+function saveOpenMessage(chooseFolder: boolean): void {
+  const at = reader.owner();
+  if (at.accountId === "" || at.sourceId === "") return;
+  if (!exportPlatformWritable()) {
+    refuseExportPlatform();
+    return;
+  }
+  void exportMessage(
+    { accountId: at.accountId, sourceId: at.sourceId, suggestedName: String(reader.summary()?.subject ?? "") },
+    { chooseFolder },
+  );
 }
 
 // ------------------------------------------------------------------ notices
@@ -274,6 +295,8 @@ function Footer(props: { compact: boolean }) {
     return listStore.keyAction("trash", [id()]) || "trash";
   });
   const caps = computed(() => listStore.capabilitiesFor(id()));
+  /** Save as .eml: the open member's provider serves bytes and this desktop writes them. */
+  const canSave = computed(() => canSaveAsEml(listStore.providerOf(id())));
   const answering = () => summary()?.isDraft !== true;
   // Each button once, placed by the wide and the compact bar alike.
   const reply = () => <ToolButton label="Reply" icon="reply" iconOnly shortcut="r" onPress={() => reader.compose("reply")} />;
@@ -314,6 +337,19 @@ function Footer(props: { compact: boolean }) {
       onPress={() => listStore.act(trashAction(), [id()])}
     />
   );
+  // The message itself, not the conversation's row: Downloads by default.
+  const saveEml = () => (
+    <If when={canSave()}>
+      <ToolButton
+        testID="reader-save-eml"
+        label="Save as .eml"
+        icon="download"
+        iconOnly
+        shortcut="mod-shift-s"
+        onPress={() => saveOpenMessage(false)}
+      />
+    </If>
+  );
   // A phone, or a pane too narrow for the whole bar: the answers and the
   // filing stay in view, spread over the width as a phone's toolbar is, and
   // how to show the message, its zoom and the browser go to a menu at the
@@ -337,6 +373,10 @@ function Footer(props: { compact: boolean }) {
         <ActionBarSpacer />
       </If>
       {trash()}
+      <If when={canSave()}>
+        <ActionBarSpacer />
+        {saveEml()}
+      </If>
       <If when={reader.hasHtml() || readerPrefs.zoom() !== 1 || caps().web}>
         <ActionBarSpacer />
         <MenuButton testID="reader-more" label="More actions" icon="more" iconOnly placement="top" align="end">
@@ -390,6 +430,7 @@ function Footer(props: { compact: boolean }) {
           {archive()}
           {move()}
           {trash()}
+          {saveEml()}
         </ActionBarGroup>
         <ActionBarSpacer />
         {/* The body's zoom, shown only while it is not 100%: a zoom nobody can
@@ -453,6 +494,9 @@ function Message() {
   registerCommand("reply", answer("reply"));
   registerCommand("replyAll", answer("replyAll"));
   registerCommand("forward", answer("forward"));
+  // The reader answers for the member it shows, so the list's cursor row never
+  // stands in for it (src/features/list/index.tsx stands down while open).
+  registerCommand("saveAsEml", () => saveOpenMessage(false));
   registerCommand("scrollDown", () => scrollBy(1));
   registerCommand("scrollUp", () => scrollBy(-1));
 

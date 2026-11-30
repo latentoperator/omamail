@@ -86,6 +86,24 @@ test("what is live where", () => {
   expect(keymap.isEnabled(byId("toggleSidebar"), "calendar", false)).toBe(true);
 });
 
+test("Ctrl+Shift+S saves one message in mail, and nothing in a field or behind the sheet", () => {
+  const save = byId("saveAsEml");
+  expect(save.keys).toEqual(["Ctrl+Shift+S"]);
+  expect(save.contexts).toEqual(["list", "reader"]);
+  expect(keymap.nshKeystroke("Ctrl+Shift+S")).toBe("mod+shift+s");
+  for (const c of ["list", "reader"]) expect(keymap.isEnabled(save, c, false)).toBe(true);
+  // A focused field's own context, the calendar, and the pages never see it.
+  for (const c of ["compose", "search", "page", "eventCompose", "eventDescription", "assistant", "assistantCommands", "calendar"]) {
+    expect(keymap.isEnabled(save, c, false)).toBe(false);
+    expect(keymap.sequencesFor(c).some((e) => e.id === "saveAsEml")).toBe(false);
+  }
+  // Behind the shortcut sheet nothing fires but the rows that survive it.
+  expect(keymap.isEnabled(save, "list", true)).toBe(false);
+  expect(keymap.isEnabled(save, "reader", true)).toBe(false);
+  // Nothing else claims the keystroke, in any context.
+  expect(keymap.conflicts().filter((c) => c.keys === "Ctrl+Shift+S")).toEqual([]);
+});
+
 test("the sheet and the bar write keys their own way", () => {
   const groups = keymap.helpGroups();
   // "Open the selected message" (Enter, o) and its list-only Right are one row.
