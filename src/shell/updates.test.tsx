@@ -1,8 +1,10 @@
-// Updates: the quiet check at launch, and the "Check for Updates..." rows in
-// the app menu and Settings, which ask NSH's updater with every outcome shown.
-// The updater is a stand-in that records each call; nothing is downloaded.
+// Updates in this private build: nsh.json has no "updater" block, the app
+// never asks NSH's updater, and no "Check for Updates..." row is offered in
+// the app menu or Settings (updates.ts). The updater is a stand-in that
+// records each call; nothing is downloaded.
 import { expect, open, test } from "nsh/test";
 import { guardNative } from "../testing/previewGuard";
+import { UPDATES_ENABLED } from "./updates";
 
 type Prompt = { quiet?: boolean | null } | null | undefined;
 
@@ -27,18 +29,20 @@ function backend() {
   };
 }
 
-test("the app looks for an update once at launch, quietly", async () => {
+test("the private build has updates switched off", () => {
+  expect(UPDATES_ENABLED).toBe(false);
+});
+
+test("the app does not look for an update at launch", async () => {
   const prompts: Prompt[] = [];
   const app = await open("../../App.tsx", { modules: { ...backend(), ...updater(prompts) }, width: 1280, height: 820 });
   await app.waitFor("status-bar");
-  expect(prompts.length).toBe(1);
-  expect(prompts[0]?.quiet).toBe(true);
+  expect(prompts.length).toBe(0);
 });
 
-test("the app menu's Check for Updates... asks with every outcome shown", async () => {
+test("the desktop app menu offers no Check for Updates...", async () => {
   const prompts: Prompt[] = [];
   const guard = guardNative();
-  // The menu offers Check for Updates... on desktops only (AppMenu.tsx).
   const app = await open("./fixtures/MenuApp.tsx", {
     width: 800,
     height: 600,
@@ -46,42 +50,21 @@ test("the app menu's Check for Updates... asks with every outcome shown", async 
     modules: { ...guard.modules, ...updater(prompts) },
   });
   await app.press("label:Menu");
-  await app.press("id:app-menu-updates");
-  await app.waitFor("id:app-menu-updates", { state: "gone" });
-  expect(prompts.length).toBe(1);
-  expect(prompts[0]?.quiet).toBe(false);
+  // Quit is desktop-only too: its row shows this is the desktop menu.
+  await app.waitFor("id:app-menu-quit");
+  expect(app.shows("id:app-menu-updates")).toBe(false);
+  expect(prompts.length).toBe(0);
   guard.assertNoCalls();
 });
 
-test("a failed check from the menu says so in the status bar", async () => {
-  const app = await open("../../App.tsx", {
-    width: 1280,
-    height: 820,
-    platform: "linux",
-    modules: {
-      ...backend(),
-      "nsh/updater": {
-        promptForUpdate: (options: Prompt) => {
-          // The launch check fails quietly; only the one the user asked for speaks.
-          throw new Error(options?.quiet ? "offline at launch" : "offline");
-        },
-      },
-    },
-  });
-  await app.waitFor("status-bar");
-  expect(app.shows("text:Could not check for updates")).toBe(false);
-  await app.press("label:Menu");
-  await app.press("id:app-menu-updates");
-  await app.waitFor("text:Could not check for updates");
-});
-
-test("Settings' Check for Updates... asks with every outcome shown", async () => {
+test("Settings shows the version and says the build does not update itself", async () => {
   const prompts: Prompt[] = [];
   const app = await open("../../App.tsx", { modules: { ...backend(), ...updater(prompts) }, width: 1280, height: 820 });
   await app.waitFor("status-bar");
   await app.press("label:Menu");
   await app.press("id:app-menu-settings");
-  await app.waitFor("id:settings-check-updates");
-  await app.press("id:settings-check-updates");
-  expect(prompts.map((options) => options?.quiet)).toEqual([true, false]);
+  await app.waitFor("id:settings-version-label");
+  expect(app.shows("id:settings-check-updates")).toBe(false);
+  expect(app.shows("text:This private build does not update itself; new versions come from rebuilding it.")).toBe(true);
+  expect(prompts.length).toBe(0);
 });

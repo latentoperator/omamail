@@ -10,7 +10,7 @@ import { chordLabel } from "../keys/labels";
 import type { IconName } from "nsh-omarchy";
 import { Kbd, Menu, MenuItem, MenuSeparator, NavRow, Popover, Separator, sizedBox, ToolButton, touchUI, type IconKey, cx } from "../ui";
 import { nextSelectable } from "./menuCursor";
-import { checkForUpdates } from "./updates";
+import { checkForUpdates, UPDATES_ENABLED } from "./updates";
 
 export const PROJECT_URL = "https://github.com/huacnlee/omamail";
 export const AUTHOR_URL = "https://x.com/huacnlee";
@@ -77,7 +77,7 @@ export function AppMenu(props: AppMenuProps) {
     { id: "github", label: "GitHub...", icon: "code", glyph: "external-link", visible: true, enabled: true, run: () => void openExternal(PROJECT_URL) },
     { id: "twitter", label: "Twitter...", icon: "browser", glyph: "external-link", visible: true, enabled: true, run: () => void openExternal(AUTHOR_URL) },
     {
-      id: "updates", label: "Check for Updates...", icon: "refresh", visible: platform.desktop, enabled: true, separated: true,
+      id: "updates", label: "Check for Updates...", icon: "refresh", visible: platform.desktop && UPDATES_ENABLED, enabled: true, separated: true,
       run: () => checkForUpdates(),
     },
     { id: "quit", label: "Quit", icon: "logout", visible: props.canQuit && platform.desktop, enabled: true, separated: true, run: () => props.onQuit() },

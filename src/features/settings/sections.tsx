@@ -9,7 +9,7 @@ import * as Google from "../../mail/providers/google";
 import { Button, Checkbox, cx, Switch, Hint, SettingRow, Input, SegmentedControl, Select, Stepper, TEXT, toast } from "../../ui";
 import { diagnose } from "../assistant";
 import { googleClient } from "../accounts/flows";
-import { checkForUpdates } from "../../shell/updates";
+import { checkForUpdates, UPDATES_ENABLED } from "../../shell/updates";
 import { accountsStore } from "../../mail/accounts-store";
 import * as Model from "./model";
 import { settings } from "./store";
@@ -30,13 +30,20 @@ export function GeneralSection() {
 
   return (
     <View>
-      <SettingRow title="Version" description="Omamail checks for a new version at launch and asks before it updates.">
+      <SettingRow
+        title="Version"
+        description={UPDATES_ENABLED
+          ? "Omamail checks for a new version at launch and asks before it updates."
+          : "This private build does not update itself; new versions come from rebuilding it."}
+      >
         {/* One control group: under the words on a narrow page, the number stays beside its button. */}
         <View class="flex-row items-center gap-6">
           <Text testID="settings-version-label" class={cx(TEXT.caption, TEXT.mono)}>
             {appInfo().version ?? "unknown"}
           </Text>
-          <Button testID="settings-check-updates" size="small" label="Check for Updates..." onPress={() => checkForUpdates()} />
+          <If when={UPDATES_ENABLED}>
+            <Button testID="settings-check-updates" size="small" label="Check for Updates..." onPress={() => checkForUpdates()} />
+          </If>
         </View>
       </SettingRow>
       <SettingRow
