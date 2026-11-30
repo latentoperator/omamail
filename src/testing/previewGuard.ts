@@ -39,6 +39,9 @@ export const NATIVE_MEMBERS = [
   "MailClient.status",
   "MailClient.setDefault",
   "MailClient.migrateLegacy",
+  // Flat functions of the export folder module (`export_folder.rs`).
+  "pickExportFolder",
+  "openExportFolder",
 ] as const;
 
 export interface NativeGuard {

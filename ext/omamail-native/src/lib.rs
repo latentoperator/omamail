@@ -8,6 +8,7 @@
 mod analytics;
 mod diagnostics;
 mod entry;
+mod export_folder;
 mod mail_client;
 mod worker;
 
@@ -19,6 +20,7 @@ use nsh_core::prelude::*;
 fn native(registry: &mut Registry) {
     entry::keep();
     registry.module::<Backend>();
+    registry.module::<export_folder::ExportFolder>();
     registry.module::<diagnostics::Diagnostics>();
     registry.module::<mail_client::MailClient>();
 }
@@ -33,7 +35,11 @@ impl Backend {
     /// reply object (`{ result }` or `{ error: { code, message, data? } }`).
     /// Rejects only when the backend cannot run (`backend_unavailable`).
     pub async fn request(method: String, params: JsonValue) -> Result<JsonValue, String> {
-        worker::request(method, params).await
+        let reply = worker::request(method.clone(), params).await?;
+        // A successful export is what makes its folder openable later
+        // (`openExportFolder`); every other reply records nothing.
+        export_folder::note_reply(&method, &reply);
+        Ok(reply)
     }
 
     /// Sends a consented batch to Omamail's fixed statistics endpoint.
