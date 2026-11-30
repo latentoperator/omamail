@@ -26,6 +26,11 @@ pub(crate) const PLATFORM_UNSUPPORTED: &str = "mail_export_platform_unsupported"
 const WRITE_FAILED: &str = "mail_export_write_failed";
 const CANCELLED: &str = "request_cancelled";
 const TIMED_OUT: &str = "request_timed_out";
+/// The product size limit for one exported message: above the 20 MiB
+/// attachment ceiling and below the transport's 32 MiB response bound. The
+/// IMAP fetch enforces it from the literal's announced length, so an
+/// over-limit message is refused before its octets are read into memory.
+pub(crate) const MAX_BYTES: usize = 25 * 1024 * 1024;
 /// The longest basename, including `.eml`, in bytes.
 const MAX_FILENAME: usize = 240;
 
