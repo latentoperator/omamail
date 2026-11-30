@@ -341,6 +341,9 @@ the port does instead.
   credentials: `core/src/auth/mod.rs`, `calendar/discovery_runtime_tests.rs`;
   attachment paths: `compose/tests.rs`, `mail/send_tests.rs`; mailto argv:
   `ext/omamail-native/src/lib.rs`; agent jobs: `core/src/agent/jobs.rs`.
+  Export destination and open-folder: `ext/omamail-native/src/export_folder.rs`
+  (Linux desktop: the picker is the system's dialog, and the opener takes
+  only a path an export reply carried in the same process).
   The curl config batch has no successor (nothing runs curl any more).
   New-mail notifications are `notify()` in `src/features/list/store.ts`.
   Default mail client and diagnostics: `ext/omamail-native/src/mail_client.rs`
