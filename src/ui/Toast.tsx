@@ -56,7 +56,7 @@ const GUTTER = 16;
  * (28), with a gap: a notice that names what a control just did must not
  * cover that control. Written in base-14 points, as the bars are.
  */
-export const TOAST_ABOVE_TOOLBAR = 80;
+const TOAST_ABOVE_TOOLBAR = 80;
 const TICK_MS = 50;
 const DURATION = 140; // nsh-omarchy DURATION_BASE
 const FAST = "duration-[90ms]"; // DURATION_FAST

@@ -25,7 +25,7 @@ import { ConfirmHost, cx, DURATION, FILL, SplitPane, SplitPanel, Toaster, touchU
 import { Header } from "./Header";
 import { EdgeSwipeBack, MobileNavBar, MobileToolbar } from "./MobileNav";
 import { migrateLegacyMailClient, startLaunchLinks } from "./launch";
-import { bodyFor, LIST, listWidthFor, modeFor, SIDEBAR, sidebarVisible, sidebarWidthFor, type BodyState } from "./layout";
+import { bodyFor, LIST, listWidthFor, modeFor, readerActionsVisible, SIDEBAR, sidebarVisible, sidebarWidthFor, type BodyState } from "./layout";
 import { animateNextLayout } from "./motion";
 import { ShortcutHelp } from "./ShortcutHelp";
 import { hidesOnClose } from "./windowFocus";
@@ -86,10 +86,11 @@ export function Shell(props: ShellProps) {
   // keeps the desktop's chrome; a Linux phone opts in (ui/touch.ts).
   const phone = () => touchUI() && compact();
   // The reader's message actions sit on the pane's lower edge, at the window's
-  // right end where toasts show: the Toaster lifts over them there, so a
-  // notice never covers the control it is about. A phone's toolbar is a
-  // different region, and the Toaster already clears it.
-  const readerToolbar = () => !phone() && app.readerOpen() && (body() === "split" || body() === "reader");
+  // right end where toasts show: the Toaster lifts over them there, so a notice
+  // never covers the control it is about. A phone is left to the Toaster's own
+  // toolbar placement; Save as .eml is a desktop command, so its card is not
+  // shown there.
+  const readerToolbar = () => readerActionsVisible(state(), phone());
 
   // The phone's screens slide as a navigation stack does: a pushed screen
   // (the reader, Settings) comes in from the trailing edge, and going back

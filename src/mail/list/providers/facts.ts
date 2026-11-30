@@ -16,7 +16,9 @@ export interface ListCapabilities {
   /** "Open web inbox...": the provider has a web view of a query (core `webBox`). */
   webBox: boolean;
   search: boolean;
-  /** "Save as .eml": the provider serves exact original bytes (core `emlExport`). */
+  /** "Save as .eml": the provider serves exact original bytes (core `emlExport`).
+   * A ceiling only: only Linux writes exports, and the platform gate belongs to
+   * the caller (core refuses `mail_export_platform_unsupported`). */
   emlExport: boolean;
 }
 

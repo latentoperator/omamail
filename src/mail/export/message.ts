@@ -13,10 +13,11 @@
 // file the backend actually wrote — it can carry a " (2)" the subject did not —
 // and the folder, in plain text. A failure is the same toast as an error, with
 // the sentence saying what happened, so neither state rests on colour alone.
-import { toast } from "../../ui";
+import { dismissToast, toast } from "../../ui";
 import { app } from "../../app/store";
 import { call } from "../../backend/client";
-import { capabilitiesOf } from "../list/providers";
+import { capabilitiesOf } from "../list/providers/facts";
+import { errorCode } from "../list/providers/shared";
 import { chooseExportFolder, openExportFolder } from "./folder";
 
 /** The message to save, and the account that owned it when the action began. */
@@ -75,7 +76,7 @@ export interface ExportDeps {
   /** One `mail.exportEml` call. */
   exportEml(params: ExportRequestParams): Promise<ExportResult>;
   /** What the person is told: the Saved card, or the sentence a failure needs. */
-  reporter: { saved(result: ExportResult): void; refused(message: string): void };
+  reporter: { saved(result: ExportResult): void; refused(message: string, code: string): void };
 }
 
 const PRODUCTION: ExportDeps = {
@@ -91,7 +92,7 @@ const PRODUCTION: ExportDeps = {
   exportEml: (params) => call<ExportResult>("mail.exportEml", params),
   reporter: {
     saved: (result) => showSavedCard(result),
-    refused: (message) => showExportFailure(message),
+    refused: (message, code) => showExportFailure(message, code),
   },
 };
 
@@ -120,7 +121,9 @@ export async function exportMessage(target: ExportTarget, options: ExportOptions
   const where = deps ?? PRODUCTION;
   const accountId = String(target?.accountId ?? "");
   const sourceId = String(target?.sourceId ?? "");
-  if (accountId === "" || sourceId === "") return refuse(where, "mail_export_message_invalid");
+  // A missing owner is a missing mailbox, not a bad message.
+  if (accountId === "") return refuse(where, "mail_account_unknown");
+  if (sourceId === "") return refuse(where, "mail_export_message_invalid");
   // Read now, before the dialog can wait.
   const owner = where.accounts.find(accountId);
   if (!owner) return refuse(where, "mail_account_unknown");
@@ -150,7 +153,9 @@ export async function exportMessage(target: ExportTarget, options: ExportOptions
       const result = await where.exportEml({
         account: accountId,
         id: sourceId,
-        suggestedName: String(target?.suggestedName ?? ""),
+        // The hint only names a file; a subject with a control character would
+        // make the backend refuse the whole request, so it is cleaned here.
+        suggestedName: hint(target?.suggestedName),
         ...(directory === undefined ? {} : { directory }),
       });
       where.reporter.saved(result);
@@ -180,6 +185,8 @@ export function showSavedCard(result: ExportResult): string {
   const saved = splitPath(path);
   const name = String(result?.filename ?? "").trim() || saved.name;
   const folder = String(result?.directory ?? "").trim() || saved.folder;
+  // A failure from an earlier attempt is no longer true.
+  dismissToast(FAILURE_CARD_ID);
   return toast({
     id: SAVED_CARD_ID,
     kind: "success",
@@ -190,9 +197,18 @@ export function showSavedCard(result: ExportResult): string {
   });
 }
 
-/** Says why nothing was saved, in the words the code means. */
-export function showExportFailure(message: string): string {
-  return toast({ id: "eml-export-failed", title: message, kind: "error" });
+/** The failure notice's toast id: a later failure replaces the one before it. */
+const FAILURE_CARD_ID = "eml-export-failed";
+
+/**
+ * Says why nothing was saved, in the words the code means. A refusal the person
+ * can simply retry past ("already saving", a message that has since left the
+ * screen) is a warning that goes by itself; a real failure stays until it is
+ * read and dismissed.
+ */
+export function showExportFailure(message: string, code = ""): string {
+  const retryable = code === "mail_export_in_flight" || code === "export_message_stale";
+  return toast({ id: FAILURE_CARD_ID, title: message, kind: retryable ? "warning" : "error" });
 }
 
 /** Opens the folder of the file this export wrote, or says why it could not. */
@@ -222,8 +238,6 @@ const EXPORT_ERRORS: Record<string, string> = {
   request_cancelled: "Saving the message as .eml was cancelled",
   request_timed_out: "The mail server did not answer in time, so nothing was saved",
   mail_account_unknown: "That mailbox is no longer set up, so nothing was saved",
-  mail_auth_failed: "The server rejected the sign-in. Sign in again.",
-  auth_signed_out: "The server rejected the sign-in. Sign in again.",
   export_message_stale: "That message is no longer on screen, so nothing was saved",
   export_folder_unavailable: "Choosing a folder is not available on this platform",
   export_folder_dialog_failed: "Choosing a folder is not available here",
@@ -232,7 +246,9 @@ const EXPORT_ERRORS: Record<string, string> = {
   export_missing: "That folder could not be opened",
   export_refused: "That folder could not be opened",
   open_failed: "That folder could not be opened",
-  invalid_params: "That message cannot be saved as .eml",
+  // The JSON-RPC layer's own refusal of the params: after the name hint is
+  // cleaned above, the chosen folder is the only thing left that can cause it.
+  invalid_params: "That folder is not one this can save to",
 };
 
 /** The sentence for `code`; `directory` names the folder a write failed into. */
@@ -246,17 +262,22 @@ export function exportErrorText(code: string, directory = ""): string {
 
 function refuse(where: ExportDeps, code: string, directory = ""): ExportOutcome {
   const message = exportErrorText(code, directory);
-  where.reporter.refused(message);
+  where.reporter.refused(message, code);
   return { status: "refused", code, message };
 }
 
-/** The stable code a rejection carries: Rust's code string or a BackendError's message. */
+/** The stable code a rejection carries, as the transport reports it. */
 function codeOf(error: unknown): string {
-  if (typeof error === "string") return error;
-  const code = (error as { code?: unknown })?.code;
-  if (typeof code === "string" && code !== "") return code;
-  const message = String((error as Error)?.message ?? "").trim();
-  return message !== "" ? message : "mail_export_fetch_failed";
+  const code = errorCode(error).trim();
+  // The JSON-RPC layer words a params refusal itself ("Invalid params"); the
+  // export codes pass through unchanged.
+  if (/^invalid params$/i.test(code)) return "invalid_params";
+  return code !== "" ? code : "mail_export_fetch_failed";
+}
+
+/** A sender-controlled subject as a filename hint: one line, no controls. */
+function hint(subject: unknown): string {
+  return String(subject ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
 }
 
 function splitPath(path: string): { name: string; folder: string } {

@@ -49,7 +49,7 @@ test("dismiss and Open folder both close it, and the folder asked for is the fil
   expect(app.shows(CARD)).toBe(false);
 });
 
-test("it leaves after eight seconds, and the pointer holds it", async () => {
+test("it stays eight seconds, and the pointer holds it", async () => {
   const app = await open(APP, OPTIONS);
   await app.press("id:save-one");
   await app.waitFor(CARD);
@@ -57,6 +57,9 @@ test("it leaves after eight seconds, and the pointer holds it", async () => {
   await app.clock!.runFor(9000);
   expect(app.shows(CARD)).toBe(true);
   await app.hover("id:save-one");
-  await app.clock!.runFor(9000);
+  // Still there at 7.9 seconds (a default six-second toast would be gone).
+  await app.clock!.runFor(7900);
+  expect(app.shows(CARD)).toBe(true);
+  await app.clock!.runFor(400);
   expect(app.shows(CARD)).toBe(false);
 });

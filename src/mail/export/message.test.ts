@@ -177,44 +177,57 @@ test("an empty account or message is refused without asking anything", async () 
   const h = harness(merged(ALLOWED));
   expect(await exportMessage({ accountId: "", sourceId: "7:INBOX" }, { chooseFolder: false })).toMatchObject({
     status: "refused",
-    code: "mail_export_message_invalid",
+    code: "mail_account_unknown",
   });
   expect(await exportMessage({ accountId: "imap:jane@example.org", sourceId: "" }, { chooseFolder: false })).toMatchObject({
     status: "refused",
+    code: "mail_export_message_invalid",
   });
   expect(h.calls).toEqual([]);
   expect(h.state.picks).toBe(0);
 });
 
-test("every code the backend and the desktop report becomes its own sentence", () => {
-  const codes = [
-    "mail_export_too_large",
-    "mail_export_message_missing",
-    "mail_export_message_invalid",
-    "mail_export_incomplete",
-    "mail_export_fetch_failed",
-    "mail_export_in_flight",
-    "mail_export_directory_invalid",
-    "mail_export_unsupported",
-    "mail_export_platform_unsupported",
-    "request_cancelled",
-    "request_timed_out",
-    "mail_account_unknown",
-    "export_folder_unavailable",
-    "export_folder_dialog_failed",
-    "export_folder_invalid",
-    "export_not_recorded",
-    "export_missing",
-    "export_refused",
-    "open_failed",
-  ];
-  const sentences = codes.map((code) => exportErrorText(code));
-  expect(sentences).not.toContain("Could not save the message as .eml");
-  // Each export refusal says something its own; the folder refusals share the
-  // two sentences a person can act on (choose an existing folder; it opened).
-  expect(new Set(sentences.slice(0, 12)).size).toBe(12);
-  expect(exportErrorText("export_folder_unavailable")).toBe("Choosing a folder is not available on this platform");
-  expect(exportErrorText("export_folder_invalid")).toBe("That is not an existing folder");
+test("a sender's control characters are cleaned out of the filename hint", async () => {
+  const h = harness(merged(ALLOWED));
+  const outcome = await exportMessage(
+    { ...TARGET, suggestedName: "Quarterly\nreport\t\u0000final" },
+    { chooseFolder: false },
+  );
+  expect(outcome.status).toBe("saved");
+  expect(h.calls).toEqual([{ account: "imap:jane@example.org", id: "7:INBOX", suggestedName: "Quarterly report final" }]);
+});
+
+test("the transport's own params refusal is said in words, not its raw text", async () => {
+  const h = harness(merged(ALLOWED), { pick: "/home/jane/Ex ports", result: new Error("Invalid params") });
+  const outcome = await exportMessage(TARGET, { chooseFolder: true });
+  expect(outcome).toMatchObject({ code: "invalid_params", message: "That folder is not one this can save to" });
+});
+
+test("every code the backend and the desktop report has its own sentence", () => {
+  const sentences: Record<string, string> = {
+    mail_export_too_large: "This message is larger than 25 MB, so it was not saved",
+    mail_export_message_missing: "That message is no longer on the server",
+    mail_export_message_invalid: "That message cannot be saved as .eml",
+    mail_export_incomplete: "The mail server sent an incomplete message, so nothing was saved",
+    mail_export_fetch_failed: "The mail server could not send the message, so nothing was saved",
+    mail_export_in_flight: "Already saving a message as .eml",
+    mail_export_directory_invalid: "That folder is not one this can save to",
+    mail_export_unsupported: "This mailbox cannot save messages as .eml",
+    mail_export_platform_unsupported: "Saving messages as .eml is only available on Linux",
+    request_cancelled: "Saving the message as .eml was cancelled",
+    request_timed_out: "The mail server did not answer in time, so nothing was saved",
+    mail_account_unknown: "That mailbox is no longer set up, so nothing was saved",
+    export_message_stale: "That message is no longer on screen, so nothing was saved",
+    export_folder_unavailable: "Choosing a folder is not available on this platform",
+    export_folder_dialog_failed: "Choosing a folder is not available here",
+    export_folder_invalid: "That is not an existing folder",
+    export_not_recorded: "That folder could not be opened",
+    export_missing: "That folder could not be opened",
+    export_refused: "That folder could not be opened",
+    open_failed: "That folder could not be opened",
+    invalid_params: "That folder is not one this can save to",
+  };
+  for (const [code, sentence] of Object.entries(sentences)) expect(exportErrorText(code)).toBe(sentence);
   // A failed write names the folder it tried when one was chosen.
   expect(exportErrorText("mail_export_write_failed", "/home/jane/Exports")).toBe(
     "Could not write the .eml file to /home/jane/Exports",
