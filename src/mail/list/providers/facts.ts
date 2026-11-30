@@ -16,6 +16,8 @@ export interface ListCapabilities {
   /** "Open web inbox...": the provider has a web view of a query (core `webBox`). */
   webBox: boolean;
   search: boolean;
+  /** "Save as .eml": the provider serves exact original bytes (core `emlExport`). */
+  emlExport: boolean;
 }
 
 interface Facts {
@@ -26,7 +28,7 @@ interface Facts {
 
 const cap = (c: Partial<ListCapabilities>): ListCapabilities => ({
   archive: false, star: false, spam: false, move: false, labels: false,
-  conversations: false, batch: false, web: false, webBox: false, search: false, ...c,
+  conversations: false, batch: false, web: false, webBox: false, search: false, emlExport: false, ...c,
 });
 
 const IMAP_QUERIES = {
@@ -59,12 +61,12 @@ const FACTS: Record<string, Facts> = {
   },
   imap: {
     name: "IMAP",
-    capabilities: cap({ archive: true, star: true, move: true, batch: true, search: true }),
+    capabilities: cap({ archive: true, star: true, move: true, batch: true, search: true, emlExport: true }),
     queries: IMAP_QUERIES,
   },
   outlook: {
     name: "Outlook",
-    capabilities: cap({ archive: true, star: true, move: true, batch: true, search: true }),
+    capabilities: cap({ archive: true, star: true, move: true, batch: true, search: true, emlExport: true }),
     queries: IMAP_QUERIES,
   },
   jmap: {

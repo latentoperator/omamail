@@ -53,6 +53,13 @@ exports or fields and says so in its report; it never rewrites them.
   keyboard cursor; `app.openOverlay("compose")` opens compose. Compose takes
   its draft from `compose` feature store (`openCompose(draft)` exported from
   `src/features/compose/store.ts`).
+- Save as .eml: `exportMessage` (`src/mail/export/message.ts`) reads the
+  owning account before the folder dialog and again after it answers, and the
+  request names that account — never the one the window shows when the dialog
+  closes. The capability is core's `emlExport` (IMAP and Outlook), mirrored in
+  `src/mail/list/providers/facts.ts`; a cancel saves nothing. The Saved card
+  is the ui Toaster's notice with an Open folder action, and the shell lifts
+  the Toaster over the reader's bottom bar while a message is open.
 - Look: tokens only (`bg-background`, `bg-surface`, `text-text-secondary`,
   `border-border`, `text-danger`, ... from `theme.json`, which is
   nsh-omarchy's `themes/omarchy.json`). No raw colors. Icons through

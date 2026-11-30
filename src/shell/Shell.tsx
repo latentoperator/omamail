@@ -85,6 +85,11 @@ export function Shell(props: ShellProps) {
   // A phone: one column and touch. A tablet or a desktop window this narrow
   // keeps the desktop's chrome; a Linux phone opts in (ui/touch.ts).
   const phone = () => touchUI() && compact();
+  // The reader's message actions sit on the pane's lower edge, at the window's
+  // right end where toasts show: the Toaster lifts over them there, so a
+  // notice never covers the control it is about. A phone's toolbar is a
+  // different region, and the Toaster already clears it.
+  const readerToolbar = () => !phone() && app.readerOpen() && (body() === "split" || body() === "reader");
 
   // The phone's screens slide as a navigation stack does: a pushed screen
   // (the reader, Settings) comes in from the trailing edge, and going back
@@ -202,7 +207,7 @@ export function Shell(props: ShellProps) {
       <ShortcutHelp />
       {/* Reminders, the event composer and delete confirm, on every page. */}
       <CalendarService />
-      <Toaster />
+      <Toaster aboveToolbar={readerToolbar} />
       {/* Where ui confirm() asks: the main window only, not compose's. */}
       <ConfirmHost />
     </View>
