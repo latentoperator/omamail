@@ -31,8 +31,8 @@ pub(crate) const PLATFORM_UNSUPPORTED: &str = "mail_export_platform_unsupported"
 /// separately, because the user can act on that distinction.
 const WRITE_REFUSED: &str = "mail_export_write_failed";
 /// The named destination is not a folder this process may write into: it is
-/// missing, is a symlink, or is shared with other users.
-#[cfg(target_os = "linux")]
+/// missing, is a symlink, is shared with other users, or cannot be named in
+/// the JSON result.
 const DIRECTORY_INVALID: &str = "mail_export_directory_invalid";
 const UNSUPPORTED: &str = "mail_export_unsupported";
 /// A fetch refused for a reason the user cannot act on: a dropped connection,
@@ -464,6 +464,18 @@ pub(crate) async fn export_with(
     }
     if !crate::providers::can(request.account.provider.id(), "emlExport", refusals) {
         return Err(UNSUPPORTED);
+    }
+    // The result names the destination as JSON strings. A path that is not
+    // valid UTF-8 can never be reported, so it is refused before any fetch
+    // rather than after the file is already committed.
+    if request
+        .directory
+        .as_deref()
+        .unwrap_or(downloads)
+        .to_str()
+        .is_none()
+    {
+        return Err(DIRECTORY_INVALID);
     }
     // Reject a malformed `<uid>:<folder>` before any credential or network
     // work, and derive the canonical identity for admission. Leading zeros on

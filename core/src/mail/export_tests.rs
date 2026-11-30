@@ -931,3 +931,23 @@ async fn a_queued_same_account_request_does_not_block_another_account() {
     assert!(b1.await.unwrap().is_ok());
     fs::remove_dir_all(dir).unwrap();
 }
+
+// The result names the destination as JSON strings. A Downloads folder the
+// process cannot spell in UTF-8 is refused before the fetch, so the file is
+// never committed and the reply never panics on an unrepresentable path.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_destination_that_cannot_be_named_is_refused_before_the_fetch() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scratch("service-non-utf8");
+    let downloads = dir.join(std::ffi::OsStr::from_bytes(b"downloads\xff"));
+    fs::create_dir(&downloads).unwrap();
+    let adapter = Fake::ok(b"body");
+    assert_eq!(
+        export(&adapter, request(), &downloads, &Value::Null).await,
+        Err("mail_export_directory_invalid")
+    );
+    assert_eq!(adapter.calls(), 0, "no fetch is attempted");
+    assert!(fs::read_dir(&downloads).unwrap().next().is_none());
+    fs::remove_dir_all(dir).unwrap();
+}
