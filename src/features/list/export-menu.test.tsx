@@ -152,6 +152,27 @@ test("Ctrl+Shift+S in the reader saves the message it shows", async () => {
   expect(exported(log)[0].params).toEqual({ account: "imap:jane@example.com", id: "1:INBOX", suggestedName: "Subject 1" });
 });
 
+test("Ctrl+Shift+S back in the list saves the cursor's row, not the retained reader", async () => {
+  // Open row 1, then `u`: the reader stays mounted beside the list (the split
+  // view) but the keyboard is back in the list. Shift-click row 2, which is
+  // the cursor and a different message from the one the reader retains.
+  // Escape is not this path: it clears the retained selection, and the bug
+  // needs a reader that is still showing a message the list no longer follows.
+  const { app, log } = await start();
+  await app.press("id:message-row-0");
+  await app.waitFor("id:reader-actions");
+  await app.keyboard.press("u");
+  await app.waitUntil(() => app.accessibility("id:message-row-0")?.selected !== true);
+  await app.keyboard.down("shift");
+  await app.press("id:message-row-1");
+  await app.keyboard.up("shift");
+  await app.keyboard.press("ctrl+shift+s");
+  await app.waitUntil(() => exported(log).length === 1);
+  expect(exported(log)[0].params).toEqual({ account: "imap:jane@example.com", id: "2:INBOX", suggestedName: "Subject 2" });
+  // The card names the file the backend wrote, so the wrong message would show here too.
+  await app.waitFor("text:Saved Subject 2.eml");
+});
+
 test("on macOS the row menu offers no Save as .eml", async () => {
   const { app, log } = await start({ platform: "macos" });
   await app.rightClick("id:message-row-0");

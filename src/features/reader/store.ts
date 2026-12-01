@@ -132,6 +132,13 @@ const calendarDone = signal(false);
 const calendarMessage = signal("");
 const saving = signal<Record<string, true>>({});
 const suggestions = signal<EventSuggestion[]>([]);
+/** Who owned the open message when it was opened: the account and that
+ * account's own id for it. Save as .eml reads this pair and never resolves
+ * the open id again (`owner()`), which would answer for whichever account the
+ * window shows by then — an unqualified id means the current account
+ * (listStore.ownerOf), and a registry refresh can drop the account that
+ * opened the message without clearing the selection. */
+const exportOwner = signal<{ accountId: string; sourceId: string } | null>(null);
 
 let serial = 0;
 let live = false;
@@ -166,6 +173,27 @@ function owner() {
   const account = untracked(() => app.accounts()).find((a) => a.id === found.accountId) ?? null;
   return { id, accountId: found.accountId, sourceId: found.sourceId, provider: account?.provider ?? "", email: account?.email ?? "" };
 }
+
+/** Remembers who owns `id` now: the moment a message is opened, so later
+ * reading of the same id (after a registry refresh, an account switch) cannot
+ * move the message to another account. */
+function bindExportOwner(id: string) {
+  const at = untracked(() => listStore.ownerOf(id));
+  exportOwner.set({ accountId: at.accountId, sourceId: at.sourceId });
+}
+
+/** Where Save as .eml may write, or null when it must ask for nothing: the
+ * pair bound at open, while that account is still set up and still the account
+ * the window shows. A removed account (a registry refresh can leave another
+ * IMAP mailbox holding the same folder and UID) or a moved window is inert,
+ * never another account's bytes under this message's subject. */
+const exportTarget = computed<{ accountId: string; sourceId: string } | null>(() => {
+  const at = exportOwner();
+  if (!at || at.accountId === "" || at.sourceId === "") return null;
+  if (!app.accounts().some((a) => a.id === at.accountId)) return null;
+  if (!app.unified() && app.accountId() !== "" && app.accountId() !== at.accountId) return null;
+  return at;
+});
 
 function note(text: string) {
   app.setNotice(text);
@@ -218,8 +246,12 @@ function open(id: string) {
   cancelCurrent = null;
   openId.set(id);
   reset();
-  if (id === "") return;
+  if (id === "") {
+    exportOwner.set(null);
+    return;
+  }
   const at = owner();
+  bindExportOwner(id);
   if (at.accountId === "" || at.sourceId === "") {
     error.set("Could not open that message");
     return;
@@ -1178,6 +1210,7 @@ export function previewMessage(id: string, resource: any) {
   live = false;
   markedRead = true;
   openId.set(id);
+  bindExportOwner(id);
   reset();
   apply(resource, false, false, serial);
 }
@@ -1242,6 +1275,9 @@ export const reader = {
   // What the assistant found in the message (the assistant feature sets them).
   /** The open message's account and the id its provider uses. */
   owner: computed(() => listStore.ownerOf(openId())),
+  /** Where Save as .eml may write: the owner bound when this message opened,
+   * or null when that account is gone or the window now shows another one. */
+  exportTarget,
   /** The body as plain text (what an AI look reads beside the subject). */
   bodyText: () => body().text,
   /** The message came from a mailing list (it offers an unsubscribe). */
