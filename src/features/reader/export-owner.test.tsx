@@ -126,15 +126,14 @@ test("a registry refresh that drops the open message's account leaves Save as .e
   expect(app.shows("id:reader-save-eml")).toBe(true);
   expect(app.shows("text:Jane subject")).toBe(true);
 
-  const before = exported(fake.log).length;
   await app.press("id:reader-save-eml");
   await app.wait(300);
-  expect(exported(fake.log).length).toBe(before);
-  // The shortcut routes to the same reader and must be inert too.
   await app.keyboard.press("ctrl+shift+s");
   await app.wait(300);
-  expect(exported(fake.log).length).toBe(before);
-  // Every request this window made names the account that opened the message:
-  // the survivor was never asked for its `1:INBOX`.
-  expect(exported(fake.log).map((c) => c.params.account)).toEqual([JANE.id]);
+  // Neither trigger added a request, and the only request this window made is
+  // the one save before the refresh: Jane's message, never the survivor's
+  // `1:INBOX` under Jane's subject.
+  expect(exported(fake.log).map((c) => c.params)).toEqual([
+    { account: JANE.id, id: "1:INBOX", suggestedName: "Jane subject" },
+  ]);
 });
