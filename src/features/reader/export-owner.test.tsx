@@ -134,4 +134,7 @@ test("a registry refresh that drops the open message's account leaves Save as .e
   await app.keyboard.press("ctrl+shift+s");
   await app.wait(300);
   expect(exported(fake.log).length).toBe(before);
+  // Every request this window made names the account that opened the message:
+  // the survivor was never asked for its `1:INBOX`.
+  expect(exported(fake.log).map((c) => c.params.account)).toEqual([JANE.id]);
 });
