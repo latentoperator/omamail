@@ -128,8 +128,10 @@ test("the list shortcut asks for nothing when the retained cursor's account is g
   await app.keyboard.press("ctrl+shift+s");
   await app.wait(500);
   // Sam's mailbox does hold `1:INBOX` (the fake answers it), so a request would
-  // have saved Sam's mail; there is none.
+  // have saved Sam's mail; there is none. Nor is anything said: the list has no
+  // row to save, so it neither asks nor reports a refusal.
   expect(exported(fake.log)).toEqual([]);
+  expect(app.texts().some((text) => text.includes("mailbox has changed") || text.includes("Could not save"))).toBe(false);
 });
 
 test("the list shortcut asks for nothing when the cursor's row has left the list", async () => {
@@ -172,6 +174,8 @@ test("the list shortcut asks for nothing when the cursor's row has left the list
 
   await app.keyboard.press("ctrl+shift+s");
   await app.wait(500);
-  // Not row 2 (the row that slid under the cursor) and not the gone row.
+  // Not row 2 (the row that slid under the cursor) and not the gone row; and
+  // no refusal is shown, because the list has nothing to act on.
   expect(exported(fake.log)).toEqual([]);
+  expect(app.texts().some((text) => text.includes("mailbox has changed") || text.includes("Could not save"))).toBe(false);
 });
