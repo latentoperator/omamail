@@ -18,6 +18,13 @@ pub use types::{
 #[cfg(target_os = "linux")]
 pub use export::{PinSink, set_export_pin_sink};
 
+/// The native desktop crate's handoff test runs this build's real writer
+/// without an account or a provider. Compiled only for that test build
+/// (`test-support`), never for the shipped library.
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+#[doc(hidden)]
+pub use export::write_export_for_test;
+
 #[cfg(test)]
 pub(crate) mod tests;
 

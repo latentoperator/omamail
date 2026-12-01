@@ -298,9 +298,14 @@ pub(crate) fn write_unique_in(
     }
     // Pin the staged inode and the verified directory before the link: the
     // descriptors keep either object from being recycled, and a failure here
-    // must not leave a published name behind.
-    let file_pin = pin_file(fd)?;
-    let dir_pin = pin_directory(dir_fd)?;
+    // must not leave a published name behind. Only a registered host can ever
+    // consult them — a headless build (`omamail serve`, the CLI) keeps its
+    // reply's token but would otherwise hold two descriptors per save that
+    // nothing can resolve.
+    let pins = match EXPORT_PIN_SINK.get() {
+        Some(_) => Some((pin_file(fd)?, pin_directory(dir_fd)?)),
+        None => None,
+    };
     let path = Path::new(filename);
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let suffix = path
@@ -339,9 +344,13 @@ pub(crate) fn write_unique_in(
         };
         if linked == 0 {
             // The host takes ownership of the live references; without a host
-            // (a CLI build) they are simply dropped and the token opens nothing.
+            // (a CLI build) there are none to take and the token opens nothing.
             if let Some(sink) = EXPORT_PIN_SINK.get() {
-                sink(&token, directory, OsStr::new(&candidate), file_pin, dir_pin);
+                // A sink was registered when the pins were taken above, so the
+                // descriptors that belong with this token are here.
+                if let Some((file_pin, dir_pin)) = pins {
+                    sink(&token, directory, OsStr::new(&candidate), file_pin, dir_pin);
+                }
             }
             return Ok(Written {
                 path: directory.join(&candidate),
@@ -354,6 +363,33 @@ pub(crate) fn write_unique_in(
         return Err(WRITE_REFUSED);
     }
     Err(WRITE_REFUSED)
+}
+
+/// Run the writer's real publication path on bytes the caller already holds:
+/// stage in the destination, pin, `linkat` without replacing, and hand the live
+/// references to the registered sink, exactly as `mail.exportEml` does after its
+/// fetch. It exists for the native desktop crate's handoff test, which resolves
+/// the returned token in its own registry; it is not part of the shipped
+/// surface.
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+#[doc(hidden)]
+pub fn write_export_for_test(
+    directory: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<String, &'static str> {
+    let dir = crate::platform::private_fs::directories(directory, &[], false)
+        .map_err(|_| DIRECTORY_INVALID)?
+        .ok_or(DIRECTORY_INVALID)?;
+    let written = write_unique_in(
+        directory,
+        &dir,
+        filename,
+        bytes,
+        Instant::now() + EXPORT_DEADLINE,
+        &Cancellation::default(),
+    )?;
+    Ok(written.export_token)
 }
 
 /// An opaque, unguessable token naming one export's live references. 256 bits
