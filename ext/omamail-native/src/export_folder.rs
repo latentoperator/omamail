@@ -11,12 +11,15 @@
 //! Opening is narrower than picking. The only paths it accepts are those a
 //! successful `mail.exportEml` reply carried through
 //! [`crate::Backend::request`] in this process: the bridge records each one
-//! as it passes. Before anything starts, the recorded file must still exist,
-//! still be a regular file owned by this user, and still resolve inside the
-//! folder the reply named; a made-up path, a URL, a program name, another
-//! file in the same folder, a replaced file and a swapped folder are all
-//! refused. What starts is the platform's file manager on that folder — a
-//! fixed program with one argument, never a shell.
+//! as it passes, with the device and inode the writer held for the file and
+//! for the folder. Before anything starts, the folder is opened as a handle
+//! (`O_PATH | O_DIRECTORY | O_NOFOLLOW`) and its identity compared with the
+//! record, and the file is looked up through that handle without following
+//! links and compared the same way; a made-up path, a URL, a program name,
+//! another file in the same folder, a replacement regular file, a
+//! replacement folder and a link in either place are all refused. What
+//! starts is the platform's file manager on that folder — a fixed program
+//! with one argument, never a shell.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -71,10 +74,10 @@ impl ExportFolder {
     /// reply in this process wrote. Rejects with `export_folder_unavailable`
     /// off a Linux desktop, `export_not_recorded` for any path no export
     /// replied with, `export_missing` once the file is gone,
-    /// `export_refused` when it, or the folder around it, is no longer what
-    /// the export left (a link, another owner, a swapped folder), and
-    /// `open_failed` when the desktop opened nothing. Nothing starts unless
-    /// every check passes.
+    /// `export_refused` when it, or the folder around it, is no longer the
+    /// object the export's writer held (a link, a replacement file, a
+    /// replacement folder), and `open_failed` when the desktop opened
+    /// nothing. Nothing starts unless every check passes.
     pub async fn open_export_folder(path: String) -> Result<(), String> {
         if !DESKTOP {
             return Err(UNAVAILABLE.to_owned());
@@ -83,6 +86,13 @@ impl ExportFolder {
             let catalog = catalog();
             catalog.folder_to_open(&path).map_err(str::to_owned)?
         };
+        // The launcher is given the folder's path, not the handle the check
+        // held: a replacement in the window between this check and the file
+        // manager's own lookup would be the one it shows. Closing that window
+        // needs a launcher that takes a descriptor (`/proc/self/fd`), which
+        // the platform's file manager command does not; the attacker would
+        // already have to write as this user. Accepted residual (Dante), and
+        // far smaller than the name-only check it replaces.
         open_path(folder).await.map_err(|_| OPEN_FAILED.to_owned())
     }
 }
@@ -117,16 +127,39 @@ fn chosen_folder(answer: Result<Option<Vec<PathBuf>>, String>) -> Result<Option<
     }
 }
 
+/// One object's identity: the device and inode the writer held. A replacement
+/// at the same path is a different inode (or lives on another device), so the
+/// name, the owner and the mode alone cannot make it pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    dev: u64,
+    ino: u64,
+}
+
+impl Identity {
+    /// The identity a reply reports as two decimal strings, so a 64-bit inode
+    /// survives JSON. A reply without both names nothing to open.
+    fn from_reply(result: &JsonValue, dev: &str, ino: &str) -> Option<Self> {
+        Some(Self {
+            dev: result.get(dev)?.as_str()?.parse().ok()?,
+            ino: result.get(ino)?.as_str()?.parse().ok()?,
+        })
+    }
+}
+
 /// An export this process made: held in memory, for this run only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Export {
     /// The reply's `path`, as the backend spelled it: the only path that
     /// opens this export.
     path: PathBuf,
-    /// The file canonically, as the reply was recorded.
-    file: PathBuf,
-    /// The folder around it, canonically: the only folder that opens.
+    /// The folder around it, as the reply named it: the only folder that
+    /// opens.
     directory: PathBuf,
+    /// The file's identity while the writer held it.
+    file_id: Identity,
+    /// The folder's identity while the writer held it.
+    directory_id: Identity,
 }
 
 /// The exports one process made, oldest first.
@@ -147,7 +180,10 @@ impl Catalog {
 
     /// Remembers the export `reply` reports, if it reports one: a success
     /// whose `path` is absolute and sits directly in the `directory` it also
-    /// names, and that still exists. Anything else leaves nothing to open.
+    /// names, with both objects' writer-verified identities to check it
+    /// against later. Nothing is read from disk here: the identities are what
+    /// the launch check re-verifies, so a record whose objects changed
+    /// meanwhile opens nothing.
     fn note(&mut self, reply: &JsonValue) {
         let Some(result) = reply.get("result") else {
             return;
@@ -158,23 +194,25 @@ impl Catalog {
         ) else {
             return;
         };
-        let path = PathBuf::from(path);
-        if !path.is_absolute() || path.parent() != Some(Path::new(directory)) {
+        let (path, directory) = (PathBuf::from(path), PathBuf::from(directory));
+        if !path.is_absolute()
+            || !directory.is_absolute()
+            || path.file_name().is_none()
+            || path.parent() != Some(directory.as_path())
+        {
             return;
         }
-        let (Ok(file), Ok(directory)) = (
-            std::fs::canonicalize(&path),
-            std::fs::canonicalize(directory),
+        let (Some(file_id), Some(directory_id)) = (
+            Identity::from_reply(result, "fileDev", "fileIno"),
+            Identity::from_reply(result, "directoryDev", "directoryIno"),
         ) else {
             return;
         };
-        if file.parent() != Some(directory.as_path()) {
-            return;
-        }
         let export = Export {
             path,
-            file,
             directory,
+            file_id,
+            directory_id,
         };
         if self.exports.last() == Some(&export) {
             return;
@@ -186,7 +224,7 @@ impl Catalog {
     }
 
     /// The folder `path` opens: only an export's own path, and only while the
-    /// file and the folder are still what that export left behind.
+    /// folder and the file are still the objects that export's writer held.
     fn folder_to_open(&self, path: &str) -> Result<PathBuf, &'static str> {
         let Some(export) = self
             .exports
@@ -196,28 +234,110 @@ impl Catalog {
         else {
             return Err(NOT_RECORDED);
         };
-        // The file is still there as a plain file of this user's: an export
-        // is written 0600, and a link is never what the backend wrote.
-        let file = std::fs::symlink_metadata(&export.file).map_err(|_| MISSING)?;
-        if !file.is_file() || file.file_type().is_symlink() || !owned_by_user(&file) {
-            return Err(REFUSED);
-        }
-        // It is still in the folder the export named, and that folder is
-        // still a real folder rather than a link to one.
-        if export.file.parent() != Some(export.directory.as_path()) {
-            return Err(REFUSED);
-        }
-        let folder = std::fs::symlink_metadata(&export.directory).map_err(|_| REFUSED)?;
-        if !folder.is_dir() || folder.file_type().is_symlink() {
-            return Err(REFUSED);
-        }
-        // The recorded paths still resolve where they did: a folder swapped
-        // for a link elsewhere no longer canonicalizes to the record.
-        match std::fs::canonicalize(&export.file) {
-            Ok(file) if file == export.file => Ok(export.directory.clone()),
-            _ => Err(REFUSED),
-        }
+        verify_recorded(export)?;
+        Ok(export.directory.clone())
     }
+}
+
+/// A descriptor this module opened, closed on every path out of the check.
+#[cfg(target_os = "linux")]
+struct Opened(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl Drop for Opened {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a descriptor this module opened and closes once.
+        unsafe { libc::close(self.0) };
+    }
+}
+
+/// The identity `stat` reported.
+#[cfg(target_os = "linux")]
+// `dev_t` and `ino_t` are already 64-bit on the Linux targets this app ships;
+// the widening is a no-op there and keeps any narrower target correct.
+#[allow(clippy::useless_conversion)]
+fn identity_of(stat: &libc::stat) -> Identity {
+    Identity {
+        dev: u64::from(stat.st_dev),
+        ino: u64::from(stat.st_ino),
+    }
+}
+
+/// Whether the folder and the file are still the objects the export's writer
+/// held: opens the folder itself as a handle (never a link taking its name),
+/// compares its identity, then looks the file up by name through that handle
+/// without following links and compares its identity and type. Any mismatch
+/// or error refuses; nothing downstream may launch.
+#[cfg(target_os = "linux")]
+fn verify_recorded(export: &Export) -> Result<(), &'static str> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(name) = export.path.file_name() else {
+        return Err(REFUSED);
+    };
+    let directory = CString::new(export.directory.as_os_str().as_bytes()).map_err(|_| REFUSED)?;
+    let name = CString::new(name.as_bytes()).map_err(|_| REFUSED)?;
+    // O_PATH: a handle to the folder itself, not to its contents. O_NOFOLLOW:
+    // the last component must be that folder, never a link to one.
+    // SAFETY: `directory` is a NUL-terminated path and the flags are plain
+    // integers; the descriptor is owned by `Opened` from here on.
+    let dir_fd = unsafe {
+        libc::open(
+            directory.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(REFUSED);
+    }
+    let dir_fd = Opened(dir_fd);
+    // SAFETY: `opened` is zeroed storage `fstat` fills, and `dir_fd` is a live
+    // descriptor to a directory.
+    let mut opened: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.0, &mut opened) } != 0 {
+        return Err(REFUSED);
+    }
+    if identity_of(&opened) != export.directory_id {
+        return Err(REFUSED);
+    }
+    // The file by its name inside that handle, the link itself never
+    // followed: a link in its place is a link, not a regular file.
+    // SAFETY: `file` is zeroed storage `fstatat` fills, `name` is
+    // NUL-terminated, and `dir_fd` is a live directory descriptor.
+    let mut file: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.0,
+            name.as_ptr(),
+            &mut file,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        return Err(match errno == Some(libc::ENOENT) {
+            true => MISSING,
+            false => REFUSED,
+        });
+    }
+    if (file.st_mode & libc::S_IFMT) != libc::S_IFREG || identity_of(&file) != export.file_id {
+        return Err(REFUSED);
+    }
+    // The same user the export ran as: only a file this user wrote, opened
+    // again by that user.
+    // SAFETY: getuid has no preconditions.
+    if file.st_uid != unsafe { libc::getuid() } {
+        return Err(REFUSED);
+    }
+    Ok(())
+}
+
+/// Off Linux this app has no desktop opener at all (`DESKTOP` is false), and
+/// the checks above are Linux-only; no record opens here.
+#[cfg(not(target_os = "linux"))]
+fn verify_recorded(_: &Export) -> Result<(), &'static str> {
+    Err(REFUSED)
 }
 
 /// The process's catalog, created empty on first use.
@@ -248,20 +368,6 @@ fn open_recorded(
     start(&folder)
 }
 
-/// `file` belongs to the user this app runs as. (Linux and macOS link libc
-/// for the check; elsewhere this app has no desktop opener at all.)
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn owned_by_user(metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: getuid has no preconditions.
-    metadata.uid() == unsafe { libc::getuid() }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn owned_by_user(_: &std::fs::Metadata) -> bool {
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Catalog, REMEMBERED, chosen_folder, open_recorded};
@@ -285,15 +391,28 @@ mod tests {
         file
     }
 
+    /// The backend's success reply for `file`: the paths, and the identities
+    /// the writer held for the file and for `directory`.
+    fn reply(file: &Path, directory: &Path) -> serde_json::Value {
+        use std::os::unix::fs::MetadataExt;
+        let file_meta = fs::symlink_metadata(file).unwrap();
+        let directory_meta = fs::symlink_metadata(directory).unwrap();
+        json!({ "result": {
+            "path": file.to_str().unwrap(),
+            "filename": file.file_name().unwrap().to_str().unwrap(),
+            "directory": directory.to_str().unwrap(),
+            "bytes": 44,
+            "fileDev": file_meta.dev().to_string(),
+            "fileIno": file_meta.ino().to_string(),
+            "directoryDev": directory_meta.dev().to_string(),
+            "directoryIno": directory_meta.ino().to_string(),
+        }})
+    }
+
     /// The catalog after the backend's reply for `file`.
     fn exported(file: &Path) -> Catalog {
         let mut catalog = Catalog::default();
-        catalog.note(&json!({ "result": {
-            "path": file.to_str().unwrap(),
-            "filename": file.file_name().unwrap().to_str().unwrap(),
-            "directory": file.parent().unwrap().to_str().unwrap(),
-            "bytes": 44,
-        }}));
+        catalog.note(&reply(file, file.parent().unwrap()));
         assert_eq!(catalog.exports.len(), 1, "the reply is recorded");
         catalog
     }
@@ -315,7 +434,8 @@ mod tests {
         let catalog = exported(&file);
         let (result, started) = try_open(file.to_str().unwrap(), &catalog);
         assert_eq!(result, Ok(()));
-        assert_eq!(started, [fs::canonicalize(&dir).unwrap()]);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0], dir);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -372,6 +492,62 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_replacement_file_of_the_same_owner_and_mode_is_refused() {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = scratch("replacement-file");
+        let file = export(&dir, "invoice.eml");
+        let catalog = exported(&file);
+        // The export keeps its inode under another name, so the replacement
+        // cannot land on it, and a new regular file takes the exported name:
+        // same name, same owner, same mode, different object.
+        let aside = dir.join("invoice.eml.exported");
+        fs::rename(&file, &aside).unwrap();
+        let mode = fs::metadata(&aside).unwrap().permissions().mode() & 0o7777;
+        let mut replacement = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&file)
+            .unwrap();
+        replacement
+            .write_all(b"From: other@example.com\r\nSubject: replaced\r\n\r\n")
+            .unwrap();
+        drop(replacement);
+        let (result, started) = try_open(file.to_str().unwrap(), &catalog);
+        assert!(started.is_empty(), "a replaced file opened a folder");
+        assert_eq!(result, Err("export_refused"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_replacement_folder_holding_the_same_name_is_refused() {
+        let dir = scratch("replacement-folder");
+        let file = export(&dir, "invoice.eml");
+        let catalog = exported(&file);
+        // The exported folder keeps its export under another name, and a new
+        // folder takes the recorded one with a same-named file inside.
+        let aside = dir.parent().unwrap().join(format!(
+            "{}.exported",
+            dir.file_name().unwrap().to_str().unwrap()
+        ));
+        fs::rename(&dir, &aside).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("invoice.eml"),
+            b"From: other@example.com\r\nSubject: replaced\r\n\r\n",
+        )
+        .unwrap();
+        let (result, started) = try_open(file.to_str().unwrap(), &catalog);
+        assert!(started.is_empty(), "a replaced folder opened");
+        assert_eq!(result, Err("export_refused"));
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&aside).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_swapped_folder_does_not_redirect_the_opener() {
         let dir = scratch("swap");
         let folder = dir.join("exports");
@@ -394,29 +570,34 @@ mod tests {
     fn only_a_complete_export_reply_is_recorded() {
         let dir = scratch("reply");
         let file = export(&dir, "invoice.eml");
-        let path = file.to_str().unwrap();
         let other = dir.join("other");
-        let mut catalog = Catalog::default();
-        let replies = [
+        let complete = reply(&file, &dir);
+        let mut incomplete = vec![
             // An error carries no result.
             json!({ "error": { "code": 1, "message": "mail_export_write_failed" } }),
             // A result without the two paths.
             json!({ "result": { "filename": "invoice.eml", "bytes": 1 } }),
-            // A path outside the folder the reply names.
-            json!({ "result": { "path": path, "directory": other.to_str().unwrap() } }),
-            // A relative path.
+            // A relative path, relative folder.
             json!({ "result": { "path": "invoice.eml", "directory": "." } }),
         ];
-        for reply in replies {
+        // A path outside the folder the reply names.
+        let mut elsewhere = complete.clone();
+        elsewhere["result"]["directory"] = json!(other.to_str().unwrap());
+        incomplete.push(elsewhere);
+        // Without the identities the writer held, there is nothing a launch
+        // could check the objects against.
+        for field in ["fileDev", "fileIno", "directoryDev", "directoryIno"] {
+            let mut without = complete.clone();
+            without["result"].as_object_mut().unwrap().remove(field);
+            incomplete.push(without);
+        }
+        let mut catalog = Catalog::default();
+        for reply in incomplete {
             catalog.note(&reply);
             assert!(catalog.exports.is_empty(), "{reply}");
         }
-        // A name no longer on disk names nothing to open.
-        fs::remove_file(&file).unwrap();
-        catalog.note(&json!({ "result": {
-            "path": path, "directory": dir.to_str().unwrap(),
-        }}));
-        assert!(catalog.exports.is_empty());
+        catalog.note(&complete);
+        assert_eq!(catalog.exports.len(), 1, "a complete reply is recorded");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -425,19 +606,13 @@ mod tests {
         let dir = scratch("bounded");
         let mut catalog = Catalog::default();
         let file = export(&dir, "invoice.eml");
-        let reply = json!({ "result": {
-            "path": file.to_str().unwrap(),
-            "directory": dir.to_str().unwrap(),
-        }});
-        catalog.note(&reply);
-        catalog.note(&reply);
+        let answer = reply(&file, &dir);
+        catalog.note(&answer);
+        catalog.note(&answer);
         assert_eq!(catalog.exports.len(), 1, "the same export is held once");
         for n in 0..REMEMBERED {
             let file = export(&dir, &format!("export-{n}.eml"));
-            catalog.note(&json!({ "result": {
-                "path": file.to_str().unwrap(),
-                "directory": dir.to_str().unwrap(),
-            }}));
+            catalog.note(&reply(&file, &dir));
         }
         assert_eq!(catalog.exports.len(), REMEMBERED);
         // The first, long past, no longer opens; the newest does.
@@ -455,15 +630,12 @@ mod tests {
     fn only_the_export_method_records_a_reply() {
         let dir = scratch("method");
         let file = export(&dir, "invoice.eml");
-        let reply = json!({ "result": {
-            "path": file.to_str().unwrap(),
-            "directory": dir.to_str().unwrap(),
-        }});
+        let answer = reply(&file, &dir);
         let mut catalog = Catalog::default();
-        catalog.note_reply("mail.read", &reply);
+        catalog.note_reply("mail.read", &answer);
         catalog.note_reply("mail.exportEml", &json!({ "result": null }));
         assert!(catalog.exports.is_empty(), "nothing to open");
-        catalog.note_reply("mail.exportEml", &reply);
+        catalog.note_reply("mail.exportEml", &answer);
         assert_eq!(catalog.exports.len(), 1);
         let (result, started) = try_open(file.to_str().unwrap(), &catalog);
         assert_eq!(result, Ok(()));
