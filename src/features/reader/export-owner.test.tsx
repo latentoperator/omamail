@@ -230,3 +230,69 @@ test("a refresh that redelivers the open id under a new incarnation leaves the r
     account: JANE.id, id: "1:INBOX", suggestedName: "Jane subject", incarnation: "2",
   });
 });
+
+/** The first fake, with `reader.open` answering the cached read under
+ * incarnation 1 and the live read as `live` says (or not at all). */
+function cachedThenLive(live: "unversioned" | "fails") {
+  const fake = backend();
+  const mod = fake.modules["omamail-native"] as any;
+  const original = mod["Backend.request"];
+  mod["Backend.request"] = (method: string, params: any) => {
+    if (method !== "reader.open") return original(method, params);
+    fake.log.push({ method, params });
+    if (params?.cacheOnly !== true && live === "fails") return { error: { code: -1, message: "offline" } };
+    const cached = params?.cacheOnly === true;
+    const text = cached ? "Cached body" : "Live body without a version";
+    return {
+      result: {
+        nativeContent: { body: { text, source: "text", bodyDirection: "ltr" }, attachments: [] },
+        nativeSummary: cached ? { subject: "Jane subject", incarnation: "1" } : { subject: "Jane subject" },
+        nativeRender: null,
+        hasHtml: false,
+      },
+    };
+  };
+  return fake;
+}
+
+test("a live read without an incarnation does not inherit the cached read's", async () => {
+  // The cached answer was read under incarnation 1; the live answer that
+  // replaces its body observed none. The bytes on screen are the live ones, so
+  // there is no incarnation to compare and Save asks for nothing at all, from
+  // the button or the shortcut.
+  const fake = cachedThenLive("unversioned");
+  const app = await open("../../../App.tsx", {
+    modules: fake.modules, width: 1280, height: 820, platform: "linux",
+    storage: { "omamail.settings": JSON.stringify({ unifiedMailboxes: false }) },
+  });
+  await app.waitFor("text:Jane subject");
+  await app.press("id:message-row-0");
+  await app.waitFor("text:Live body without a version");
+  expect(fake.log.filter((c) => c.method === "reader.open").map((c) => c.params.cacheOnly)).toEqual([true, false]);
+
+  await app.press("id:reader-save-eml");
+  await app.wait(300);
+  await app.keyboard.press("ctrl+shift+s");
+  await app.wait(300);
+  expect(exported(fake.log)).toEqual([]);
+});
+
+test("a cached read with an incarnation still saves when the live read fails", async () => {
+  // The control for the test above: with the cached bytes on screen and no
+  // live answer applied, the cached read's own incarnation travels.
+  const fake = cachedThenLive("fails");
+  const app = await open("../../../App.tsx", {
+    modules: fake.modules, width: 1280, height: 820, platform: "linux",
+    storage: { "omamail.settings": JSON.stringify({ unifiedMailboxes: false }) },
+  });
+  await app.waitFor("text:Jane subject");
+  await app.press("id:message-row-0");
+  await app.waitFor("text:Cached body");
+  await app.waitUntil(() => fake.log.filter((c) => c.method === "reader.open").length === 2);
+
+  await app.press("id:reader-save-eml");
+  await app.waitUntil(() => exported(fake.log).length === 1);
+  expect(exported(fake.log)[0].params).toEqual({
+    account: JANE.id, id: "1:INBOX", suggestedName: "Jane subject", incarnation: "1",
+  });
+});

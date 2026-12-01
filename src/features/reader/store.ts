@@ -309,9 +309,10 @@ function apply(resource: any, cached: boolean, allowedAtRead: boolean, mine: num
   batch(() => {
     const native = hydrate(resource.nativeSummary);
     // The read's own mailbox observation, the one that produced these bytes.
-    if (typeof native.incarnation === "string" && native.incarnation !== "") {
-      readIncarnation.set(native.incarnation);
-    }
+    // Set on every applied answer, in the same batch as the body: a live read
+    // that observed no incarnation clears the cached read's, so Save asks for
+    // nothing rather than naming a version that belongs to other bytes.
+    readIncarnation.set(typeof native.incarnation === "string" ? native.incarnation : "");
     const before = untracked(() => detail()) ?? {};
     // Merged, not replaced: a provider whose read carries no subject (HEY reads
     // a conversation) would otherwise blank the one the list drew.
