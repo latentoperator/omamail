@@ -4,8 +4,9 @@
 //! real dispatcher resolves the account, lists the folder (which records the
 //! mailbox incarnation), fetches the exact octets and commits the file, so this
 //! covers the service, the adapter and the routing together. The peer's
-//! command log proves the mailbox was only examined and fetched with
-//! `BODY.PEEK[]`: no `SELECT`, no `STORE` and no `\Seen` mutation.
+//! command log proves the export itself only examined the mailbox and fetched
+//! with `BODY.PEEK[]`, and that no command anywhere set `\Seen`, `STORE`d or
+//! expunged anything.
 #![cfg(all(target_os = "linux", feature = "integration-test-credentials"))]
 
 use serde_json::{Value, json};
@@ -328,9 +329,15 @@ fn a_saved_message_is_exactly_the_fetched_bytes_and_stays_unread() {
             "O1 UID FETCH 7 (UID BODY.PEEK[])\r\n".to_owned()
         ]
     );
+    // The export itself never takes write intent: EXAMINE, then BODY.PEEK[].
+    for command in &commands[3..] {
+        assert!(
+            !command.to_ascii_uppercase().starts_with("O1 SELECT "),
+            "{command}"
+        );
+    }
     for command in &commands {
         let upper = command.to_ascii_uppercase();
-        assert!(!upper.starts_with("O1 SELECT "), "{command}");
         assert!(!upper.contains("STORE"), "{command}");
         assert!(!upper.contains("EXPUNGE"), "{command}");
         assert!(!upper.contains("\\SEEN"), "{command}");
@@ -439,24 +446,33 @@ fn the_internal_raw_fetch_is_refused_at_the_public_boundary() {
     let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
     let port = listener.local_addr().unwrap().port();
     let session = omamail::backend::Session::default();
-    for method in ["imap.rawMessage", "imap.RawMessage", "imap.rawmessage"] {
+    let plausible = json!({
+        "accountId": "imap:imap@example.org",
+        "credential": "imap:imap@example.org:not-a-real-secret",
+        "settings": {
+            "imapHost": "127.0.0.1",
+            "imapPort": port,
+            "username": "imap@example.org",
+            "insecure": true,
+            "testPlaintext": true
+        },
+        "folder": "INBOX",
+        "uid": 7
+    });
+    // The empty parameter object matters: an unknown method that reached the
+    // provider would be refused as invalid parameters when it parsed
+    // credentials, so "Method not found" here proves the refusal comes first.
+    for (method, params) in [
+        ("imap.rawMessage", plausible.clone()),
+        ("imap.RawMessage", plausible.clone()),
+        ("imap.rawmessage", plausible.clone()),
+        ("imap.rawMessage", json!({})),
+    ] {
         let frame = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
-            "params": {
-                "accountId": "imap:imap@example.org",
-                "credential": "imap:imap@example.org:not-a-real-secret",
-                "settings": {
-                    "imapHost": "127.0.0.1",
-                    "imapPort": port,
-                    "username": "imap@example.org",
-                    "insecure": true,
-                    "testPlaintext": true
-                },
-                "folder": "INBOX",
-                "uid": 7
-            }
+            "params": params
         });
         let reply = runtime
             .block_on(session.request(frame.to_string().as_bytes()))

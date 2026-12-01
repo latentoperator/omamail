@@ -37,6 +37,7 @@ pub(crate) fn platform_supported() -> bool {
 /// One committed export: the name that was published, and the object
 /// identities the writer verified. `dev`/`ino` let the desktop host re-check
 /// the very file and directory it wrote instead of trusting a path again.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Written {
     pub(crate) path: PathBuf,
     pub(crate) file_dev: u64,
@@ -271,8 +272,11 @@ pub(crate) fn write_unique_in(
     let mut staged = unsafe { File::from_raw_fd(fd) };
     // Ownership, mode and inherited ACLs describe the inode that receives the
     // bytes. A staged inode has no directory entry yet, hence no link count.
-    if crate::platform::private_fs::validate_staged_file(&staged).is_err()
-        || staged.write_all(bytes).and_then(|_| staged.sync_all()).is_err()
+    if crate::platform::private_fs::validate_private_file(&staged, 0).is_err()
+        || staged
+            .write_all(bytes)
+            .and_then(|_| staged.sync_all())
+            .is_err()
     {
         return Err(WRITE_REFUSED);
     }
@@ -542,7 +546,10 @@ pub(crate) async fn export_without_platform(
     limits: &ExportLimits,
     control: &ExportControl,
 ) -> Result<Value, &'static str> {
-    export_inner(request, adapter, downloads, refusals, limits, control, false).await
+    export_inner(
+        request, adapter, downloads, refusals, limits, control, false,
+    )
+    .await
 }
 
 async fn export_inner(

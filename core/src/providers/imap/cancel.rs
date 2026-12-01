@@ -90,7 +90,7 @@ mod tests {
         let task = tokio::spawn(async move {
             run(&q, async move {
                 let _marker = marker;
-                std::future::pending().await
+                std::future::pending::<Result<Value>>().await
             })
             .await
         });
@@ -98,13 +98,11 @@ mod tests {
         cancel(&p).await.unwrap();
         assert_eq!(task.await.unwrap(), Err("request_cancelled"));
         assert!(dropped.load(Ordering::SeqCst));
-        assert_eq!(
-            run(&p, async {
-                panic!("cancelled continuation must not execute")
-            })
-            .await,
-            Err("request_cancelled")
-        );
+        let refused: Result<Value> = run(&p, async {
+            panic!("cancelled continuation must not execute")
+        })
+        .await;
+        assert_eq!(refused, Err("request_cancelled"));
         let other = json!({"accountId":"imap:other@example.org","requestToken":"one"});
         assert_eq!(
             run(&other, async { Ok(json!({"ok":true})) }).await.unwrap()["ok"],
@@ -171,7 +169,7 @@ mod tests {
         let second = tokio::spawn(async move {
             run(&b, async move {
                 ready.notify_one();
-                std::future::pending().await
+                std::future::pending::<Result<Value>>().await
             })
             .await
         });

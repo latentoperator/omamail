@@ -349,7 +349,8 @@ mod peer_tests {
 
     /// A read-only selection reply carrying the mailbox incarnation.
     fn selected(validity: u32) -> Vec<u8> {
-        format!("* OK [UIDVALIDITY {validity}] valid\r\nO1 OK [READ-ONLY] selected\r\n").into_bytes()
+        format!("* OK [UIDVALIDITY {validity}] valid\r\nO1 OK [READ-ONLY] selected\r\n")
+            .into_bytes()
     }
 
     /// The saved bytes are the server's literal, whatever they contain, and
@@ -444,7 +445,8 @@ mod peer_tests {
     }
 
     /// No record at all is equally unverifiable: export refuses rather than
-    /// trusting whatever incarnation the fetch connection happens to see.
+    /// trusting whatever incarnation the fetch connection happens to see. The
+    /// folder is one no other case reads, because the record is per process.
     #[tokio::test]
     async fn an_unrecorded_mailbox_incarnation_is_refused_before_the_fetch() {
         let (listener, port) = server().await;
@@ -452,7 +454,10 @@ mod peer_tests {
             let (socket, _) = listener.accept().await.unwrap();
             let mut w: Wire = BufReader::new(Box::new(socket));
             handshake(&mut w).await;
-            assert_eq!(line(&mut w).await.unwrap(), b"O1 EXAMINE \"INBOX\"\r\n");
+            assert_eq!(
+                line(&mut w).await.unwrap(),
+                b"O1 EXAMINE \"Unrecorded\"\r\n"
+            );
             write(&mut w, &selected(1)).await.unwrap();
             let mut buf = [0u8; 64];
             assert_eq!(
@@ -468,7 +473,7 @@ mod peer_tests {
         // No `remember`: this folder was never read in this process.
         let p = params(port);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), fetch_resolved(&p, 7, "INBOX"))
+            tokio::time::timeout(Duration::from_secs(5), fetch_resolved(&p, 7, "Unrecorded"))
                 .await
                 .expect("the unverifiable selection did not finish")
                 .unwrap_err(),

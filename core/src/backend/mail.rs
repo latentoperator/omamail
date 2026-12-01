@@ -1,6 +1,5 @@
 use super::Session;
 use crate::mail::{ActRequest, ExportRequest, ListRequest, Provider, ReadRequest, SendRequest};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 

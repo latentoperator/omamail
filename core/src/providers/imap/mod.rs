@@ -4,8 +4,8 @@ mod export;
 pub(crate) mod idle;
 mod mutation;
 mod read;
-pub(crate) use export::fetch_for_export;
 use base64::{Engine, engine::general_purpose::STANDARD};
+pub(crate) use export::fetch_for_export;
 pub(crate) use read::message_id;
 use serde_json::{Value, json};
 use std::{

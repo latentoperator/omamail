@@ -1003,14 +1003,8 @@ async fn a_committed_export_reports_the_verified_identities() {
         .unwrap();
     let path = PathBuf::from(result["path"].as_str().unwrap());
     let file = fs::metadata(&path).unwrap();
-    assert_eq!(
-        file.dev().to_string(),
-        result["fileDev"].as_str().unwrap()
-    );
-    assert_eq!(
-        file.ino().to_string(),
-        result["fileIno"].as_str().unwrap()
-    );
+    assert_eq!(file.dev().to_string(), result["fileDev"].as_str().unwrap());
+    assert_eq!(file.ino().to_string(), result["fileIno"].as_str().unwrap());
     let directory = fs::metadata(&dir).unwrap();
     assert_eq!(
         directory.dev().to_string(),
@@ -1043,7 +1037,11 @@ async fn an_unsupported_platform_refuses_before_any_fetch() {
         .await,
         Err("mail_export_platform_unsupported")
     );
-    assert_eq!(adapter.calls(), 0, "an unsupported platform contacts nobody");
+    assert_eq!(
+        adapter.calls(),
+        0,
+        "an unsupported platform contacts nobody"
+    );
     assert!(
         fs::read_dir(&dir).unwrap().next().is_none(),
         "an unsupported platform creates no file"
