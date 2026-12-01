@@ -28,6 +28,10 @@ export interface ExportTarget {
   sourceId: string;
   /** The subject, for the filename hint. Sender-controlled: Rust reduces it. */
   suggestedName?: string;
+  /** The mailbox incarnation (IMAP UIDVALIDITY) the selected message was read
+   * under: the row's own observation, never a newer folder record. IMAP export
+   * requires it; other providers ignore it. */
+  incarnation?: string;
 }
 
 /** What the backend wrote (`mail.exportEml`'s result). */
@@ -36,6 +40,9 @@ export interface ExportResult {
   filename: string;
   directory: string;
   bytes: number;
+  /** Opaque, unguessable name for the live references the writer pinned; the
+   * only thing Open folder accepts. Never shown to the person. */
+  exportToken?: string;
 }
 
 /** What the action did: the file, a cancel, or why nothing was saved. */
@@ -56,6 +63,8 @@ export interface ExportRequestParams {
   suggestedName: string;
   /** A chosen folder; left out, the backend writes to Downloads. */
   directory?: string;
+  /** The selected message's mailbox incarnation (IMAP requires it). */
+  incarnation?: string;
 }
 
 /** The accounts the window has now, read-only. */
@@ -150,12 +159,14 @@ export async function exportMessage(target: ExportTarget, options: ExportOptions
       if (!capabilitiesOf(still.provider).emlExport) return refuse(where, "mail_export_unsupported");
     }
     try {
+      const incarnation = String(target?.incarnation ?? "");
       const result = await where.exportEml({
         account: accountId,
         id: sourceId,
         // The hint only names a file; a subject with a control character would
         // make the backend refuse the whole request, so it is cleaned here.
         suggestedName: hint(target?.suggestedName),
+        ...(incarnation === "" ? {} : { incarnation }),
         ...(directory === undefined ? {} : { directory }),
       });
       where.reporter.saved(result);
@@ -185,6 +196,8 @@ export function showSavedCard(result: ExportResult): string {
   const saved = splitPath(path);
   const name = String(result?.filename ?? "").trim() || saved.name;
   const folder = String(result?.directory ?? "").trim() || saved.folder;
+  // The token names the writer's live references; the path is only shown.
+  const token = String(result?.exportToken ?? "");
   // A failure from an earlier attempt is no longer true.
   dismissToast(FAILURE_CARD_ID);
   return toast({
@@ -193,7 +206,7 @@ export function showSavedCard(result: ExportResult): string {
     title: "Saved " + (name !== "" ? name : "the message as .eml"),
     description: folder !== "" ? "in " + folder : undefined,
     timeout: SAVED_CARD_TIMEOUT,
-    action: path !== "" ? { label: "Open folder...", onAction: () => void openSavedFolder(path) } : undefined,
+    action: token !== "" ? { label: "Open folder...", onAction: () => void openSavedFolder(token) } : undefined,
   });
 }
 
@@ -212,9 +225,9 @@ export function showExportFailure(message: string, code = ""): string {
 }
 
 /** Opens the folder of the file this export wrote, or says why it could not. */
-async function openSavedFolder(path: string): Promise<void> {
+async function openSavedFolder(token: string): Promise<void> {
   try {
-    await openExportFolder(path);
+    await openExportFolder(token);
   } catch (error) {
     showExportFailure(exportErrorText(codeOf(error)));
   }

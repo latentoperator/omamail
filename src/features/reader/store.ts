@@ -139,6 +139,11 @@ const suggestions = signal<EventSuggestion[]>([]);
  * (listStore.ownerOf), and a registry refresh can drop the account that
  * opened the message without clearing the selection. */
 const exportOwner = signal<{ accountId: string; sourceId: string } | null>(null);
+/** The mailbox incarnation (IMAP UIDVALIDITY) the open message's own read
+ * observed. Cleared with the message and set when its read arrives, so an
+ * export names the mailbox that produced what is on screen, never a newer one
+ * the folder has since been recreated into. */
+const readIncarnation = signal("");
 
 let serial = 0;
 let live = false;
@@ -187,12 +192,15 @@ function bindExportOwner(id: string) {
  * the window shows. A removed account (a registry refresh can leave another
  * IMAP mailbox holding the same folder and UID) or a moved window is inert,
  * never another account's bytes under this message's subject. */
-const exportTarget = computed<{ accountId: string; sourceId: string } | null>(() => {
+const exportTarget = computed<
+  { accountId: string; sourceId: string; incarnation?: string } | null
+>(() => {
   const at = exportOwner();
   if (!at || at.accountId === "" || at.sourceId === "") return null;
   if (!app.accounts().some((a) => a.id === at.accountId)) return null;
   if (!app.unified() && app.accountId() !== "" && app.accountId() !== at.accountId) return null;
-  return at;
+  const incarnation = readIncarnation();
+  return incarnation === "" ? at : { ...at, incarnation };
 });
 
 function note(text: string) {
@@ -209,6 +217,7 @@ function readerOptions() {
 function reset() {
   batch(() => {
     detail.set(null);
+    readIncarnation.set("");
     loading.set(false);
     painted.set(false);
     error.set("");
@@ -299,6 +308,10 @@ function apply(resource: any, cached: boolean, allowedAtRead: boolean, mine: num
   const ready = rendered(resource.nativeRender);
   batch(() => {
     const native = hydrate(resource.nativeSummary);
+    // The read's own mailbox observation, the one that produced these bytes.
+    if (typeof native.incarnation === "string" && native.incarnation !== "") {
+      readIncarnation.set(native.incarnation);
+    }
     const before = untracked(() => detail()) ?? {};
     // Merged, not replaced: a provider whose read carries no subject (HEY reads
     // a conversation) would otherwise blank the one the list drew.

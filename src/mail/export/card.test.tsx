@@ -33,7 +33,7 @@ test("a second save replaces the first card", async () => {
   expect(app.count("text:in /home/jane/Documents/Exports")).toBe(1);
 });
 
-test("dismiss and Open folder both close it, and the folder asked for is the file's", async () => {
+test("dismiss and Open folder both close it, and the token asked for is the export's", async () => {
   const app = await open(APP, OPTIONS);
   await app.press("id:save-one");
   await app.waitFor(CARD);
@@ -45,7 +45,9 @@ test("dismiss and Open folder both close it, and the folder asked for is the fil
   await app.waitFor(CARD);
   await app.press("id:toast-eml-saved-action");
   await app.clock!.runFor(500);
-  expect(app.texts()).toContain("/home/jane/Documents/Exports/Note.eml");
+  // Open folder names the reference the backend pinned, never the shown path.
+  expect(app.texts()).toContain("token-two");
+  expect(app.texts()).not.toContain("/home/jane/Documents/Exports/Note.eml");
   expect(app.shows(CARD)).toBe(false);
 });
 

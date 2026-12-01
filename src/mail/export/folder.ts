@@ -2,19 +2,19 @@
 // an existing folder, and open the folder of a file this run exported.
 //
 // Rust owns both (`ext/omamail-native/src/export_folder.rs`): the picker is
-// the system's folder dialog, and the opener accepts only a path that a
-// successful `mail.exportEml` reply carried through `Backend.request` in
-// this process. This module spells that contract for the app — a cancel is
-// null, never an export, and a refusal is a code — and holds the stand-in
-// the tests use in place of the desktop.
+// the system's folder dialog, and the opener accepts only the opaque
+// `exportToken` a successful `mail.exportEml` reply carried in this process.
+// This module spells that contract for the app — a cancel is null, never an
+// export, and a refusal is a code — and holds the stand-in the tests use in
+// place of the desktop.
 import { openExportFolder as openNative, pickExportFolder as pickNative } from "omamail-native";
 
 /** The native pair, in the shape a test stands in for. */
 export interface ExportFolderNative {
   /** The absolute folder the user chose, or null when they cancelled. */
   pickExportFolder(): Promise<string | null>;
-  /** Opens the folder holding a file an export in this run wrote. */
-  openExportFolder(path: string): Promise<void>;
+  /** Opens the folder holding a file an export in this run wrote, by token. */
+  openExportFolder(token: string): Promise<void>;
 }
 
 /** Why choosing or opening a folder did not happen: Rust's stable code. */
@@ -61,16 +61,17 @@ export async function chooseExportFolder(): Promise<string | null> {
 }
 
 /**
- * Opens the folder holding `path`, the path a successful export returned in
- * this run. Rust refuses anything else (`export_not_recorded`), a file or
- * folder that changed since the export (`export_missing`, `export_refused`),
- * and a desktop that opened nothing (`open_failed`): on a refusal nothing
- * starts, so an empty path is refused here without asking at all.
+ * Opens the folder holding the file an earlier export in this run wrote, named
+ * by the opaque token its `mail.exportEml` reply carried. Rust refuses any
+ * token it did not pin or has since evicted (`export_refused`), a file or
+ * folder that is no longer the object the export pinned (`export_missing`,
+ * `export_refused`), and a desktop that opened nothing (`open_failed`): on a
+ * refusal nothing starts, so an empty token is refused here without asking.
  */
-export async function openExportFolder(path: string): Promise<void> {
-  if (!path) throw new ExportFolderError("export_not_recorded");
+export async function openExportFolder(token: string): Promise<void> {
+  if (!token) throw new ExportFolderError("export_refused");
   try {
-    await native.openExportFolder(path);
+    await native.openExportFolder(token);
   } catch (error) {
     throw failed(error);
   }

@@ -666,7 +666,14 @@ export function saveAsEml(id: string, chooseFolder: boolean): boolean {
   if (!untracked(exportPlatformWritable)) return refuseExportPlatform();
   const row = untracked(() => M.summariesById(messagesSignal(), [rowId])[0] ?? null);
   void exportMessage(
-    { accountId: owner.accountId, sourceId: owner.sourceId, suggestedName: String(row?.subject ?? "") },
+    {
+      accountId: owner.accountId,
+      sourceId: owner.sourceId,
+      suggestedName: String(row?.subject ?? ""),
+      // The row's own mailbox observation: export refuses if the mailbox has
+      // since been recreated, rather than saving whatever UID now names.
+      ...(row?.incarnation ? { incarnation: row.incarnation } : {}),
+    },
     { chooseFolder },
   );
   return true;

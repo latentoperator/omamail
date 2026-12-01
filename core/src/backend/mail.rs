@@ -17,6 +17,7 @@ impl crate::mail::export::ExportAdapter for ProviderExport {
         &'a self,
         account: &'a crate::mail::Account,
         id: &'a str,
+        incarnation: Option<&'a str>,
         request_token: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, &'static str>> + Send + 'a>> {
         Box::pin(async move {
@@ -28,6 +29,7 @@ impl crate::mail::export::ExportAdapter for ProviderExport {
                 &account.id,
                 uid as u64,
                 &folder,
+                incarnation,
                 request_token,
             )
             .await

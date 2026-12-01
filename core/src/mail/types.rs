@@ -149,6 +149,11 @@ pub struct ExportRequest {
     pub suggested_name: String,
     /// A folder the user picked. `None` saves to Downloads.
     pub directory: Option<PathBuf>,
+    /// The mailbox incarnation (IMAP UIDVALIDITY) observed when the selected
+    /// message was read. It is the connection's own observation carried on the
+    /// message, not a folder record read at export time; the IMAP fetch
+    /// requires it and refuses when it differs from its own `EXAMINE`.
+    pub incarnation: Option<String>,
 }
 
 fn params_object<'a>(
@@ -394,7 +399,10 @@ impl TryFrom<&Value> for ExportRequest {
     type Error = &'static str;
 
     fn try_from(value: &Value) -> Result<Self, Self::Error> {
-        let object = params_object(value, &["account", "id", "suggestedName", "directory"])?;
+        let object = params_object(
+            value,
+            &["account", "id", "suggestedName", "directory", "incarnation"],
+        )?;
         let wanted = object
             .get("account")
             .and_then(Value::as_str)
@@ -411,11 +419,18 @@ impl TryFrom<&Value> for ExportRequest {
         if suggested_name.chars().any(char::is_control) {
             return Err("invalid_params");
         }
+        // An opaque mailbox incarnation, bounded and free of controls. Empty
+        // is not a valid incarnation: the IMAP fetch refuses it as stale.
+        let incarnation = optional_string(object, "incarnation", "")?;
+        if incarnation.len() > 64 || incarnation.chars().any(char::is_control) {
+            return Err("invalid_params");
+        }
         Ok(Self {
             account,
             id,
             suggested_name,
             directory: export_directory(object.get("directory"))?,
+            incarnation: (!incarnation.is_empty()).then_some(incarnation),
         })
     }
 }

@@ -60,11 +60,11 @@ test("a desktop that cannot ask is a refusal with its code", async () => {
   }
 });
 
-test("Open folder asks for exactly the exported path", async () => {
+test("Open folder asks for exactly the export's token", async () => {
   const stand = desktop(null);
   useExportFolderNative(stand.native);
-  await openExportFolder("/home/jane/Downloads/Quarterly report.eml");
-  expect(stand.opened).toEqual(["/home/jane/Downloads/Quarterly report.eml"]);
+  await openExportFolder("0123456789abcdef");
+  expect(stand.opened).toEqual(["0123456789abcdef"]);
 });
 
 test("a refused open keeps its code and starts nothing", async () => {
@@ -78,13 +78,13 @@ test("a refused open keeps its code and starts nothing", async () => {
     },
   };
   useExportFolderNative(stand.native);
-  expect(await refusal(() => openExportFolder("/home/jane/Downloads/other.eml"))).toBe("export_refused");
+  expect(await refusal(() => openExportFolder("another-token"))).toBe("export_refused");
   expect(stand.opened).toEqual([]);
 });
 
-test("an empty path is refused without asking the desktop", async () => {
+test("an empty token is refused without asking the desktop", async () => {
   const stand = desktop(null);
   useExportFolderNative(stand.native);
-  expect(await refusal(() => openExportFolder(""))).toBe("export_not_recorded");
+  expect(await refusal(() => openExportFolder(""))).toBe("export_refused");
   expect(stand.opened).toEqual([]);
 });

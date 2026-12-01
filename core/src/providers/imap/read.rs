@@ -191,9 +191,10 @@ static BOXES: OnceLock<tokio::sync::Mutex<Vec<Cached>>> = OnceLock::new();
 /// The mailbox incarnation this process last observed for one account folder.
 /// A UID only names a message inside one incarnation: after a mailbox is
 /// recreated, its UIDVALIDITY changes and the same numeric UID can name
-/// different bytes. The export service compares `EXAMINE` against this record
-/// so a stale selection is refused instead of saved. Records are only written
-/// from a reply this process actually read, and only for a selected folder.
+/// different bytes. This record is the latest observation for a folder; a
+/// message instead carries its own, the UIDVALIDITY on the connection that
+/// read it, and export compares against that. Records are only written from a
+/// reply this process actually read, and only for a selected folder.
 static VALIDITY: OnceLock<std::sync::Mutex<HashMap<String, u32>>> = OnceLock::new();
 
 fn validity_key(p: &Value, folder: &str) -> String {
@@ -218,15 +219,6 @@ pub(super) fn remember_validity(p: &Value, folder: &str, data: &[u8]) {
         records.clear();
     }
     records.insert(validity_key(p, folder), current);
-}
-
-/// The UIDVALIDITY this process last observed for the account's folder.
-pub(super) fn recorded_validity(p: &Value, folder: &str) -> Option<u32> {
-    validity_records()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&validity_key(p, folder))
-        .copied()
 }
 
 /// The mailbox UIDVALIDITY a selection reply reported. This is the one parser
@@ -724,7 +716,13 @@ fn snippet(payload: &Value) -> String {
         .and_then(|parts| parts.iter().map(snippet).find(|text| !text.is_empty()))
         .unwrap_or_default()
 }
-fn parse_messages(data: &[u8], folder: &str, full: bool, boxes: &Mailboxes) -> Result<Vec<Value>> {
+fn parse_messages(
+    data: &[u8],
+    folder: &str,
+    full: bool,
+    boxes: &Mailboxes,
+    incarnation: Option<u32>,
+) -> Result<Vec<Value>> {
     let mut result = Vec::new();
     for row in nodes(data)? {
         if row.len() < 4 || !row[0].is("*") || !row[2].is("FETCH") {
@@ -767,7 +765,14 @@ fn parse_messages(data: &[u8], folder: &str, full: bool, boxes: &Mailboxes) -> R
         // The IMAP transport already bounds a whole response at `LIMIT`, so a full
         // read may carry a message with attachments larger than `MAX_MESSAGE`.
         let payload = crate::message::parse_up_to(raw, LIMIT)?;
-        result.push(json!({"id":format!("{uid}:{folder}"),"threadId":format!("{uid}:{folder}"),"labelIds":flags_labels(&flags,folder,boxes),"internalDate":date,"sizeEstimate":size,"snippet":if full{snippet(&payload)}else{String::new()},"payload":payload}));
+        let mut row = json!({"id":format!("{uid}:{folder}"),"threadId":format!("{uid}:{folder}"),"labelIds":flags_labels(&flags,folder,boxes),"internalDate":date,"sizeEstimate":size,"snippet":if full{snippet(&payload)}else{String::new()},"payload":payload});
+        // The incarnation this row was read under, from this connection's own
+        // `SELECT`. It travels with the row so an export compares the selected
+        // message's mailbox, never the folder's latest process-wide record.
+        if let Some(incarnation) = incarnation {
+            row["incarnation"] = json!(incarnation.to_string());
+        }
+        result.push(row);
     }
     Ok(result)
 }
@@ -820,6 +825,7 @@ async fn messages(p: &Value) -> Result<Value> {
         let (mut w, key) = acquire(p).await?;
         let boxes = mailboxes(&mut w, p).await?;
         let selected = command(&mut w, &format!("SELECT {}", quote(&folder)?)).await?;
+        let incarnation = uid_validity(&selected).ok();
         remember_validity(p, &folder, &selected);
         let set = uids
             .iter()
@@ -837,9 +843,11 @@ async fn messages(p: &Value) -> Result<Value> {
         )
         .await?;
         release(w, key).await;
-        tokio::task::spawn_blocking(move || parse_messages(&data, &folder, full, &boxes))
-            .await
-            .map_err(|_| "worker_failed")?
+        tokio::task::spawn_blocking(move || {
+            parse_messages(&data, &folder, full, &boxes, incarnation)
+        })
+        .await
+        .map_err(|_| "worker_failed")?
     });
     use futures_util::StreamExt;
     let mut results = futures_util::stream::iter(futures).buffer_unordered(4);

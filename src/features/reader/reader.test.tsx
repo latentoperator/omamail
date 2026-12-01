@@ -317,7 +317,9 @@ test("Save as .eml saves the open IMAP message to Downloads", async () => {
   await app.press("id:reader-save-eml");
   await app.waitUntil(() => log.some((r) => r.method === "mail.exportEml"));
   const exported = log.find((r) => r.method === "mail.exportEml")!;
-  expect(exported.params).toEqual({ account: "jane@example.com", id: "m1", suggestedName: "Quarterly report" });
+  expect(exported.params).toEqual({
+    account: "jane@example.com", id: "m1", suggestedName: "Quarterly report", incarnation: "1",
+  });
   // Downloads is the backend's default: no folder dialog, no directory param.
   expect("directory" in exported.params).toBe(false);
   expect(log.some((r) => r.method === "mail.exportEml")).toBe(true);
@@ -332,7 +334,7 @@ test("the compact bar keeps Save as .eml for a pane too narrow for the whole bar
   await app.press("id:reader-save-eml");
   await app.waitUntil(() => log.some((r) => r.method === "mail.exportEml"));
   expect(log.find((r) => r.method === "mail.exportEml")!.params).toEqual({
-    account: "jane@example.com", id: "m1", suggestedName: "Quarterly report",
+    account: "jane@example.com", id: "m1", suggestedName: "Quarterly report", incarnation: "1",
   });
 });
 

@@ -82,7 +82,13 @@ export function saveOpenMessage(chooseFolder: boolean): void {
     return;
   }
   void exportMessage(
-    { accountId: at.accountId, sourceId: at.sourceId, suggestedName: String(reader.summary()?.subject ?? "") },
+    {
+      accountId: at.accountId,
+      sourceId: at.sourceId,
+      suggestedName: String(reader.summary()?.subject ?? ""),
+      // The open read's own mailbox observation; IMAP refuses without it.
+      ...(at.incarnation ? { incarnation: at.incarnation } : {}),
+    },
     { chooseFolder },
   );
 }

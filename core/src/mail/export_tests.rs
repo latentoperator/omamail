@@ -48,6 +48,7 @@ fn request() -> ExportRequest {
         id: "42:INBOX".into(),
         suggested_name: "Project update".into(),
         directory: None,
+        incarnation: Some("1".into()),
     }
 }
 
@@ -478,6 +479,7 @@ impl ExportAdapter for Fake {
         &'a self,
         _account: &'a Account,
         _id: &'a str,
+        _incarnation: Option<&'a str>,
         _request_token: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, &'static str>> + Send + 'a>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -507,6 +509,7 @@ impl ExportAdapter for Counting {
         &'a self,
         _account: &'a Account,
         _id: &'a str,
+        _incarnation: Option<&'a str>,
         _request_token: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, &'static str>> + Send + 'a>> {
         let current = self.current.clone();
@@ -531,6 +534,7 @@ impl ExportAdapter for Hanging {
         &'a self,
         _account: &'a Account,
         _id: &'a str,
+        _incarnation: Option<&'a str>,
         _request_token: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, &'static str>> + Send + 'a>> {
         let started = self.started.clone();
@@ -857,6 +861,7 @@ async fn a_queued_same_account_request_does_not_block_another_account() {
             &'a self,
             account: &'a Account,
             _id: &'a str,
+            _incarnation: Option<&'a str>,
             _request_token: &'a str,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, &'static str>> + Send + 'a>> {
             let is_a = account.id.starts_with("imap:a");
@@ -991,31 +996,40 @@ fn a_failed_publish_never_removes_a_replaced_file() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// The result carries the identities the writer verified, so the desktop host
-/// can re-check the very object it wrote instead of resolving the path again.
+/// The result names an opaque token for the live references the writer pinned,
+/// not raw inode numbers: the desktop host opens by token, and a reply never
+/// leaks identity numbers.
 #[tokio::test]
-async fn a_committed_export_reports_the_verified_identities() {
-    use std::os::unix::fs::MetadataExt;
+async fn a_committed_export_reports_an_opaque_export_token() {
     let dir = scratch("service-identity");
     let bytes = b"Subject: hi\r\n\r\nbody";
-    let result = export(&Fake::ok(bytes), request(), &dir, &Value::Null)
+    let first = export(&Fake::ok(bytes), request(), &dir, &Value::Null)
         .await
         .unwrap();
-    let path = PathBuf::from(result["path"].as_str().unwrap());
-    let file = fs::metadata(&path).unwrap();
-    assert_eq!(file.dev().to_string(), result["fileDev"].as_str().unwrap());
-    assert_eq!(file.ino().to_string(), result["fileIno"].as_str().unwrap());
-    let directory = fs::metadata(&dir).unwrap();
-    assert_eq!(
-        directory.dev().to_string(),
-        result["directoryDev"].as_str().unwrap()
+    let path = PathBuf::from(first["path"].as_str().unwrap());
+    let token = first["exportToken"].as_str().unwrap();
+    assert_eq!(token.len(), 64, "a 256-bit token, hex encoded");
+    assert!(
+        token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "the token is opaque hex"
     );
-    assert_eq!(
-        directory.ino().to_string(),
-        result["directoryIno"].as_str().unwrap()
-    );
+    for absent in ["fileDev", "fileIno", "directoryDev", "directoryIno"] {
+        assert!(
+            first.get(absent).is_none(),
+            "a reply still reports {absent}"
+        );
+    }
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(mode(&path), 0o600);
+    // A second export gets its own token; the name is per publication.
+    let second = export(&Fake::ok(bytes), request(), &dir, &Value::Null)
+        .await
+        .unwrap();
+    assert_ne!(
+        token,
+        second["exportToken"].as_str().unwrap(),
+        "each publication is distinct"
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 

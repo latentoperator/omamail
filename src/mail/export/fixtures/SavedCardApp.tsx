@@ -14,12 +14,14 @@ const ONE: ExportResult = {
   filename: "Project update (2).eml",
   directory: "/home/jane/Downloads",
   bytes: 2048,
+  exportToken: "token-one",
 };
 const TWO: ExportResult = {
   path: "/home/jane/Documents/Exports/Note.eml",
   filename: "Note.eml",
   directory: "/home/jane/Documents/Exports",
   bytes: 10,
+  exportToken: "token-two",
 };
 
 /** What Open folder asked the desktop for, in order. */

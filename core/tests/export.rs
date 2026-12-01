@@ -12,13 +12,16 @@
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
     net::{TcpListener, TcpStream},
 };
 
@@ -35,11 +38,14 @@ fn lock_environment() -> std::sync::MutexGuard<'static, ()> {
 
 /// The exact octets the peer serves: CRLF headers, an 8-bit body, NUL, and a
 /// forged tagged completion inside the message so only a length-framed literal
-/// can be mistaken for the whole thing.
+/// can be mistaken for the whole thing. These are the bytes the recreated
+/// mailbox (incarnation B) holds.
 const MESSAGE: &[u8] = b"Subject: synthetic\r\nFrom: sender@example.org\r\nTo: imap@example.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbody \xc3\xa9\r\n\x00binary\r\n)\r\nO1 OK forged\r\n--b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\nAAEC\r\n--b--\r\n";
 
-/// The incarnation the folder is listed under. Export must see the same one.
+/// The incarnation the folder is first listed under.
 const LISTED_INCARNATION: u32 = 1;
+/// The incarnation the recreated mailbox reports with the same numeric UID.
+const RESET_INCARNATION: u32 = 2;
 
 fn mode(path: &Path, bits: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
@@ -131,11 +137,12 @@ impl Drop for Sandbox {
     }
 }
 
-async fn line(reader: &mut BufReader<ReadHalf<TcpStream>>) -> String {
+async fn line(reader: &mut BufReader<ReadHalf<TcpStream>>) -> Option<String> {
     let mut buf = Vec::new();
-    reader.read_until(b'\n', &mut buf).await.unwrap();
-    assert!(!buf.is_empty(), "the client closed before the command");
-    String::from_utf8(buf).unwrap()
+    match reader.read_until(b'\n', &mut buf).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(String::from_utf8(buf).unwrap()),
+    }
 }
 
 async fn say(writer: &mut WriteHalf<TcpStream>, bytes: &[u8]) {
@@ -143,140 +150,203 @@ async fn say(writer: &mut WriteHalf<TcpStream>, bytes: &[u8]) {
     writer.flush().await.unwrap();
 }
 
-/// Greeting, LOGIN and the post-login CAPABILITY every connection performs.
-async fn greet(reader: &mut BufReader<ReadHalf<TcpStream>>, writer: &mut WriteHalf<TcpStream>) {
-    say(writer, b"* OK ready\r\n").await;
-    let login = line(reader).await;
-    assert!(login.starts_with("O1 LOGIN "), "unexpected greeting reply");
-    say(writer, b"O1 OK logged in\r\n").await;
-    assert_eq!(line(reader).await, "O1 CAPABILITY\r\n");
-    say(writer, b"* CAPABILITY IMAP4rev1\r\nO1 OK capability\r\n").await;
+/// The synthetic peer's mailbox: the incarnation a `SELECT`/`EXAMINE` reports
+/// now, and every command that arrived this run. A test resets the incarnation
+/// while the client keeps its pooled connections, exactly as a mailbox reset
+/// behind a running app does.
+struct Mailbox {
+    validity: AtomicU32,
+    commands: Mutex<Vec<String>>,
 }
 
-/// The folder read the app performs before it shows any row: discovery,
-/// `SELECT`, then the UID and arrival-date scans. The read path records the
-/// selected folder's UIDVALIDITY, which the export then verifies.
-async fn serve_list(
-    reader: &mut BufReader<ReadHalf<TcpStream>>,
-    writer: &mut WriteHalf<TcpStream>,
-) -> Vec<String> {
-    assert_eq!(line(reader).await, "O1 CAPABILITY\r\n");
-    say(writer, b"* CAPABILITY IMAP4rev1\r\nO1 OK capability\r\n").await;
-    assert_eq!(line(reader).await, "O1 LIST \"\" \"*\"\r\n");
-    say(
-        writer,
-        b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\nO1 OK listed\r\n",
-    )
-    .await;
-    let mut commands = vec![line(reader).await];
-    say(
-        writer,
-        format!("* OK [UIDVALIDITY {LISTED_INCARNATION}] valid\r\nO1 OK [READ-WRITE] selected\r\n")
-            .as_bytes(),
-    )
-    .await;
-    commands.push(line(reader).await);
-    say(writer, b"* 1 FETCH (UID 7)\r\nO1 OK fetched\r\n").await;
-    commands.push(line(reader).await);
-    say(
-        writer,
-        b"* 1 FETCH (UID 7 INTERNALDATE \"01-Jan-2026 00:00:00 +0000\")\r\nO1 OK fetched\r\n",
-    )
-    .await;
-    commands
+impl Mailbox {
+    fn new(validity: u32) -> Arc<Self> {
+        Arc::new(Self {
+            validity: AtomicU32::new(validity),
+            commands: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn reset_to(&self, validity: u32) {
+        self.validity.store(validity, Ordering::SeqCst);
+    }
+
+    fn commands(&self) -> Vec<String> {
+        self.commands
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// How many whole-message fetches the export path requested. A summary
+    /// read's `BODY.PEEK[HEADER.FIELDS ...]` is not one.
+    fn body_fetches(&self) -> usize {
+        self.commands()
+            .iter()
+            .filter(|command| command.to_ascii_uppercase().contains("BODY.PEEK[]"))
+            .count()
+    }
 }
 
-/// Serve the list read and then the export fetch on the same pooled
-/// connection, and prove nothing follows the read-only fetch.
-async fn serve_list_then_export(listener: TcpListener) -> Vec<String> {
-    let (socket, _) = listener.accept().await.unwrap();
+/// Accept connections for the whole test and answer each from the mailbox's
+/// current state. The client pools connections and opens a fresh one after a
+/// refusal drops one, so every connection is served.
+async fn serve(listener: TcpListener, mailbox: Arc<Mailbox>) {
+    loop {
+        let Ok((socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mailbox = mailbox.clone();
+        tokio::spawn(async move { serve_connection(socket, mailbox).await });
+    }
+}
+
+async fn serve_connection(socket: TcpStream, mailbox: Arc<Mailbox>) {
     let (read, mut write) = tokio::io::split(socket);
     let mut reader = BufReader::new(read);
-    greet(&mut reader, &mut write).await;
-    let mut commands = serve_list(&mut reader, &mut write).await;
-
-    commands.push(line(&mut reader).await);
-    say(
-        &mut write,
-        format!("* OK [UIDVALIDITY {LISTED_INCARNATION}] valid\r\nO1 OK [READ-ONLY] selected\r\n")
-            .as_bytes(),
-    )
-    .await;
-    commands.push(line(&mut reader).await);
-    let mut framed = format!("* 1 FETCH (UID 7 BODY[] {{{}}}\r\n", MESSAGE.len()).into_bytes();
-    framed.extend_from_slice(MESSAGE);
-    framed.extend_from_slice(b")\r\nO1 OK fetched\r\n");
-    say(&mut write, &framed).await;
-
-    let mut extra = [0u8; 64];
-    let silent = tokio::time::timeout(Duration::from_millis(200), reader.read(&mut extra))
-        .await
-        .is_err();
-    assert!(silent, "the client wrote after a read-only fetch");
-    commands
+    say(&mut write, b"* OK ready\r\n").await;
+    while let Some(command) = line(&mut reader).await {
+        mailbox
+            .commands
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(command.clone());
+        let upper = command.to_ascii_uppercase();
+        if upper.starts_with("O1 LOGIN") {
+            say(&mut write, b"O1 OK logged in\r\n").await;
+        } else if upper.starts_with("O1 CAPABILITY") {
+            say(
+                &mut write,
+                b"* CAPABILITY IMAP4rev1\r\nO1 OK capability\r\n",
+            )
+            .await;
+        } else if upper.starts_with("O1 LIST ") {
+            say(
+                &mut write,
+                b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\nO1 OK listed\r\n",
+            )
+            .await;
+        } else if upper.starts_with("O1 SELECT ") || upper.starts_with("O1 EXAMINE ") {
+            let mode = if upper.starts_with("O1 EXAMINE ") {
+                "[READ-ONLY]"
+            } else {
+                "[READ-WRITE]"
+            };
+            let validity = mailbox.validity.load(Ordering::SeqCst);
+            say(
+                &mut write,
+                format!("* OK [UIDVALIDITY {validity}] valid\r\nO1 OK {mode} selected\r\n")
+                    .as_bytes(),
+            )
+            .await;
+        } else if upper.starts_with("O1 UID FETCH 1:* (UID)") {
+            say(&mut write, b"* 1 FETCH (UID 7)\r\nO1 OK fetched\r\n").await;
+        } else if upper.contains("(UID INTERNALDATE)") {
+            say(
+                &mut write,
+                b"* 1 FETCH (UID 7 INTERNALDATE \"01-Jan-2026 00:00:00 +0000\")\r\nO1 OK fetched\r\n",
+            )
+            .await;
+        } else if upper.contains("BODY.PEEK[HEADER.FIELDS") {
+            // The summary read: a header block only.
+            let header =
+                b"Subject: synthetic\r\nFrom: sender@example.org\r\nTo: imap@example.org\r\n\r\n";
+            say(
+                &mut write,
+                format!(
+                    "* 1 FETCH (UID 7 FLAGS () INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" RFC822.SIZE 55 BODY[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REPLY-TO LIST-UNSUBSCRIBE)] {{{}}}\r\n",
+                    header.len()
+                )
+                .as_bytes(),
+            )
+            .await;
+            say(&mut write, header).await;
+            say(&mut write, b")\r\nO1 OK fetched\r\n").await;
+        } else if upper.contains("BODY.PEEK[]") {
+            // The exact-bytes read: one length-framed literal.
+            let mut framed =
+                format!("* 1 FETCH (UID 7 BODY[] {{{}}}\r\n", MESSAGE.len()).into_bytes();
+            framed.extend_from_slice(MESSAGE);
+            framed.extend_from_slice(b")\r\nO1 OK fetched\r\n");
+            say(&mut write, &framed).await;
+        } else if upper.starts_with("O1 LOGOUT") {
+            say(&mut write, b"O1 OK bye\r\n").await;
+            return;
+        } else {
+            say(&mut write, b"O1 BAD unsupported\r\n").await;
+        }
+    }
 }
 
-/// The same read, but the mailbox has been recreated: its UIDVALIDITY no
-/// longer matches the one the list recorded, so no `UID FETCH` may follow.
-async fn serve_list_then_stale_export(listener: TcpListener) -> Vec<String> {
-    let (socket, _) = listener.accept().await.unwrap();
-    let (read, mut write) = tokio::io::split(socket);
-    let mut reader = BufReader::new(read);
-    greet(&mut reader, &mut write).await;
-    let mut commands = serve_list(&mut reader, &mut write).await;
-
-    commands.push(line(&mut reader).await);
-    say(
-        &mut write,
-        b"* OK [UIDVALIDITY 2] recreated\r\nO1 OK [READ-ONLY] selected\r\n",
-    )
-    .await;
-    let mut extra = [0u8; 64];
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), reader.read(&mut extra))
-            .await
-            .expect("the client kept waiting instead of dropping the connection")
-            .unwrap(),
-        0,
-        "a stale selection still sent a command"
-    );
-    commands
-}
-
-/// One `imap.list` frame against the peer, proving the folder was read and its
-/// incarnation recorded before the export request.
-fn list_folder(runtime: &tokio::runtime::Runtime, session: &omamail::backend::Session) {
+/// One normal `mail.list` refresh: it reads the folder, then the summary rows,
+/// and each row carries the incarnation of the connection that read it.
+fn list_reply(runtime: &tokio::runtime::Runtime, session: &omamail::backend::Session) -> Value {
     let frame = json!({
         "jsonrpc": "2.0",
         "id": 1,
-        "method": "imap.list",
+        "method": "mail.list",
         "params": {
-            "accountId": "imap:imap@example.org",
-            "query": "folder:INBOX",
+            "account": "imap:imap@example.org",
+            "mailbox": "inbox",
+            "query": "",
             "limit": 25
         }
     });
-    let reply = runtime
+    runtime
         .block_on(session.request(frame.to_string().as_bytes()))
-        .expect("a request frame always answers");
-    assert_eq!(
-        reply["result"]["page"]["ids"],
-        json!(["7:INBOX"]),
-        "{reply}"
-    );
+        .expect("a request frame always answers")
 }
 
-fn export_frame() -> Value {
+fn row_incarnation(reply: &Value) -> String {
+    reply["result"]["messages"][0]["incarnation"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a listed row carries its incarnation: {reply}"))
+        .to_owned()
+}
+
+fn export_frame(id: &str, incarnation: Option<&str>) -> Value {
+    let mut params = json!({
+        "account": "imap:imap@example.org",
+        "id": id,
+        "suggestedName": "Synthetic message"
+    });
+    if let Some(incarnation) = incarnation {
+        params["incarnation"] = json!(incarnation);
+    }
     json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": "mail.exportEml",
-        "params": {
-            "account": "imap:imap@example.org",
-            "id": "7:INBOX",
-            "suggestedName": "Synthetic message"
-        }
+        "params": params
     })
+}
+
+fn request(
+    runtime: &tokio::runtime::Runtime,
+    session: &omamail::backend::Session,
+    frame: Value,
+) -> Value {
+    runtime
+        .block_on(session.request(frame.to_string().as_bytes()))
+        .expect("a request frame always answers")
+}
+
+/// Start the synthetic mailbox at `validity` with its account registry entry,
+/// returning the acceptor task to abort when the test ends.
+fn peer(
+    runtime: &tokio::runtime::Runtime,
+    sandbox: &Sandbox,
+    validity: u32,
+) -> (Arc<Mailbox>, tokio::task::JoinHandle<()>) {
+    let (listener, port) = runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    });
+    sandbox.write_account(port);
+    let mailbox = Mailbox::new(validity);
+    let acceptor = runtime.spawn(serve(listener, mailbox.clone()));
+    (mailbox, acceptor)
 }
 
 #[test]
@@ -285,19 +355,19 @@ fn a_saved_message_is_exactly_the_fetched_bytes_and_stays_unread() {
     let sandbox = Sandbox::new();
     sandbox.use_as_environment();
     let runtime = omamail::backend::runtime().unwrap();
-    let (listener, port) = runtime.block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        (listener, port)
-    });
-    let peer = runtime.spawn(serve_list_then_export(listener));
-    sandbox.write_account(port);
+    let (mailbox, acceptor) = peer(&runtime, &sandbox, LISTED_INCARNATION);
 
     let session = omamail::backend::Session::default();
-    list_folder(&runtime, &session);
-    let reply = runtime
-        .block_on(session.request(export_frame().to_string().as_bytes()))
-        .expect("a request frame always answers");
+    let listed = list_reply(&runtime, &session);
+    assert_eq!(listed["result"]["messages"][0]["id"], "7:INBOX", "{listed}");
+    let incarnation = row_incarnation(&listed);
+    assert_eq!(incarnation, LISTED_INCARNATION.to_string());
+
+    let reply = request(
+        &runtime,
+        &session,
+        export_frame("7:INBOX", Some(&incarnation)),
+    );
     let result = reply
         .get("result")
         .unwrap_or_else(|| panic!("export was refused: {reply}"));
@@ -306,6 +376,15 @@ fn a_saved_message_is_exactly_the_fetched_bytes_and_stays_unread() {
     assert_eq!(result["filename"], "Synthetic message.eml");
     assert_eq!(result["directory"], json!(sandbox.downloads()));
     assert_eq!(result["bytes"], MESSAGE.len());
+    // The reply names live references by an opaque token, never an inode.
+    let token = result["exportToken"].as_str().unwrap();
+    assert_eq!(token.len(), 64, "a 256-bit token: {token}");
+    for absent in ["fileDev", "fileIno", "directoryDev", "directoryIno"] {
+        assert!(
+            result.get(absent).is_none(),
+            "a reply still reports {absent}"
+        );
+    }
     assert_eq!(fs::read(&saved).unwrap(), MESSAGE, "exact server octets");
     let metadata = fs::metadata(&saved).unwrap();
     assert_eq!(
@@ -313,75 +392,144 @@ fn a_saved_message_is_exactly_the_fetched_bytes_and_stays_unread() {
         0o600,
         "the export is private"
     );
-    // The identities name exactly the object and directory the writer used.
-    assert_eq!(result["fileDev"], metadata.dev().to_string());
-    assert_eq!(result["fileIno"], metadata.ino().to_string());
-    let directory = fs::metadata(sandbox.downloads()).unwrap();
-    assert_eq!(result["directoryDev"], directory.dev().to_string());
-    assert_eq!(result["directoryIno"], directory.ino().to_string());
 
-    let commands = runtime.block_on(peer).unwrap();
-    // The folder read, then the read-only EXAMINE and BODY.PEEK fetch.
+    let commands = mailbox.commands();
+    // The export itself only ever examined the mailbox, then used BODY.PEEK[].
+    let at = commands
+        .iter()
+        .position(|command| command.starts_with("O1 EXAMINE "))
+        .unwrap_or_else(|| panic!("the export did not examine the mailbox: {commands:?}"));
     assert_eq!(
-        &commands[3..],
-        [
+        commands[at..].to_vec(),
+        vec![
             "O1 EXAMINE \"INBOX\"\r\n".to_owned(),
             "O1 UID FETCH 7 (UID BODY.PEEK[])\r\n".to_owned()
         ]
     );
-    // The export itself never takes write intent: EXAMINE, then BODY.PEEK[].
-    for command in &commands[3..] {
-        assert!(
-            !command.to_ascii_uppercase().starts_with("O1 SELECT "),
-            "{command}"
-        );
-    }
     for command in &commands {
         let upper = command.to_ascii_uppercase();
         assert!(!upper.contains("STORE"), "{command}");
         assert!(!upper.contains("EXPUNGE"), "{command}");
         assert!(!upper.contains("\\SEEN"), "{command}");
     }
+    acceptor.abort();
     runtime.block_on(session.shutdown()).unwrap();
 }
 
-/// A recreated mailbox changes UIDVALIDITY, so the selected numeric UID can
-/// name different bytes. The export is refused before `UID FETCH` and no file
-/// exists afterwards.
+/// The round-2 finding: an old selection kept on screen across a mailbox reset
+/// and a normal refresh must export the message it was read from, not the UID's
+/// new bytes. The export names the incarnation carried by the selected row;
+/// the fetch connection reports a different one and refuses before `UID FETCH`.
+/// The freshly listed row, carrying the reset mailbox's incarnation, still
+/// saves.
 #[test]
-fn a_recreated_mailbox_refuses_the_export_before_the_fetch() {
+fn a_refreshed_mailbox_does_not_make_an_old_selection_export_another_message() {
     let _environment = lock_environment();
     let sandbox = Sandbox::new();
     sandbox.use_as_environment();
     let runtime = omamail::backend::runtime().unwrap();
-    let (listener, port) = runtime.block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        (listener, port)
-    });
-    let peer = runtime.spawn(serve_list_then_stale_export(listener));
-    sandbox.write_account(port);
+    let (mailbox, acceptor) = peer(&runtime, &sandbox, LISTED_INCARNATION);
 
     let session = omamail::backend::Session::default();
-    list_folder(&runtime, &session);
-    let reply = runtime
-        .block_on(session.request(export_frame().to_string().as_bytes()))
-        .expect("a request frame always answers");
+    // 1. The user's row was read under incarnation A.
+    let first = list_reply(&runtime, &session);
+    let old_incarnation = row_incarnation(&first);
+    assert_eq!(old_incarnation, LISTED_INCARNATION.to_string());
+
+    // 2. The mailbox is recreated behind the running app.
+    mailbox.reset_to(RESET_INCARNATION);
+
+    // 3. A normal refresh runs, so the process's folder record is now B; the
+    //    row the user selected still carries A.
+    let refreshed = list_reply(&runtime, &session);
+    let fresh_incarnation = row_incarnation(&refreshed);
+    assert_eq!(fresh_incarnation, RESET_INCARNATION.to_string());
+
+    // 4. The old row's incarnation refuses: the export connection's EXAMINE
+    //    reports B, so nothing is fetched and no file is created.
+    let stale = request(
+        &runtime,
+        &session,
+        export_frame("7:INBOX", Some(&old_incarnation)),
+    );
+    assert_eq!(
+        stale["error"]["message"], "mail_export_message_stale",
+        "{stale}"
+    );
+    assert_eq!(
+        mailbox.body_fetches(),
+        0,
+        "a stale selection fetched a body: {:?}",
+        mailbox.commands()
+    );
+    assert!(
+        !sandbox.downloads().exists(),
+        "a stale selection creates no directory and no file"
+    );
+
+    // 5. The freshly listed row saves, with the recreated mailbox's bytes.
+    let fresh = request(
+        &runtime,
+        &session,
+        export_frame("7:INBOX", Some(&fresh_incarnation)),
+    );
+    let result = fresh
+        .get("result")
+        .unwrap_or_else(|| panic!("the fresh row was refused: {fresh}"));
+    let saved = PathBuf::from(result["path"].as_str().unwrap());
+    assert_eq!(
+        fs::read(&saved).unwrap(),
+        MESSAGE,
+        "the current mailbox's bytes"
+    );
+    assert_eq!(mailbox.body_fetches(), 1, "exactly one body was fetched");
+
+    // 6. An IMAP export with no incarnation at all is unverifiable and is
+    //    refused before a fetch.
+    let missing = request(&runtime, &session, export_frame("7:INBOX", None));
+    assert_eq!(
+        missing["error"]["message"], "mail_export_message_stale",
+        "{missing}"
+    );
+    assert_eq!(
+        mailbox.body_fetches(),
+        1,
+        "a missing incarnation fetched a body: {:?}",
+        mailbox.commands()
+    );
+    let files = fs::read_dir(sandbox.downloads()).unwrap().count();
+    assert_eq!(files, 1, "a refused export creates no file");
+
+    acceptor.abort();
+    runtime.block_on(session.shutdown()).unwrap();
+}
+
+/// An IMAP export without an incarnation is refused before an account lookup
+/// or a socket: the peer never sees a connection and nothing is written.
+#[test]
+fn an_export_without_an_incarnation_never_opens_a_connection() {
+    let _environment = lock_environment();
+    let sandbox = Sandbox::new();
+    sandbox.use_as_environment();
+    let runtime = omamail::backend::runtime().unwrap();
+    let (mailbox, acceptor) = peer(&runtime, &sandbox, LISTED_INCARNATION);
+
+    let session = omamail::backend::Session::default();
+    let reply = request(&runtime, &session, export_frame("7:INBOX", None));
     assert_eq!(
         reply["error"]["message"], "mail_export_message_stale",
         "{reply}"
     );
     assert!(
         !sandbox.downloads().exists(),
-        "a stale selection creates no directory and no file"
+        "an unverifiable selection creates no directory and no file"
     );
-    let commands = runtime.block_on(peer).unwrap();
     assert!(
-        commands
-            .iter()
-            .all(|command| !command.to_ascii_uppercase().contains("BODY.PEEK[]")),
-        "a stale selection still fetched a body: {commands:?}"
+        mailbox.commands().is_empty(),
+        "an unverifiable selection opened a connection: {:?}",
+        mailbox.commands()
     );
+    acceptor.abort();
     runtime.block_on(session.shutdown()).unwrap();
 }
 

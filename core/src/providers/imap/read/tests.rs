@@ -4,7 +4,7 @@ fn octet_literals_do_not_create_responses_or_fetch_fields() {
     let raw = b"Subject: test\r\n\r\n* 8 FETCH (UID 999)\r\n\xc3\xa9";
     let data=[format!("* 1 FETCH (UID 42 FLAGS (\\Seen) INTERNALDATE \"11-Sep-2026 12:00:00 +0000\" RFC822.SIZE 100 BODY[] {{{}}}\r\n",raw.len()).as_bytes(),raw,b")\r\nO1 OK done\r\n"].concat();
     let boxes = parse_folders(b"* LIST (\\Inbox) \"/\" INBOX\r\n").unwrap();
-    let parsed = parse_messages(&data, "INBOX", true, &boxes).unwrap();
+    let parsed = parse_messages(&data, "INBOX", true, &boxes, None).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0]["id"], "42:INBOX");
     assert_eq!(parsed[0]["labelIds"], json!(["INBOX"]));
@@ -453,9 +453,27 @@ fn a_full_read_carries_a_message_larger_than_the_generic_parse_limit() {
     ]
     .concat();
     let boxes = parse_folders(b"* LIST (\\Inbox) \"/\" INBOX\r\n").unwrap();
-    let parsed = parse_messages(&data, "INBOX", true, &boxes).unwrap();
+    let parsed = parse_messages(&data, "INBOX", true, &boxes, None).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0]["id"], "7:INBOX");
+}
+#[test]
+fn each_parsed_message_carries_the_selection_incarnation() {
+    let raw = b"Subject: test\r\n\r\n";
+    let data = [
+        format!("* 1 FETCH (UID 42 BODY[] {{{}}}\r\n", raw.len()).as_bytes(),
+        raw.as_slice(),
+        b")\r\nO1 OK done\r\n",
+    ]
+    .concat();
+    let boxes = parse_folders(b"* LIST (\\Inbox) \"/\" INBOX\r\n").unwrap();
+    // The UIDVALIDITY the same SELECT reported travels on every row, so an
+    // export can compare the selected message's own mailbox.
+    let parsed = parse_messages(&data, "INBOX", true, &boxes, Some(7)).unwrap();
+    assert_eq!(parsed[0]["incarnation"], "7");
+    // Without an observation the row names none, and export refuses it.
+    let plain = parse_messages(&data, "INBOX", true, &boxes, None).unwrap();
+    assert!(plain[0].get("incarnation").is_none());
 }
 #[test]
 fn list_decodes_modified_utf7_surrogate_pairs() {

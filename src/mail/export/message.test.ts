@@ -67,6 +67,14 @@ test("a save names the captured account and its message, exactly once", async ()
   expect(h.refused).toEqual([]);
 });
 
+test("the selected row's incarnation travels with the request", async () => {
+  const h = harness(merged(ALLOWED));
+  await exportMessage({ ...TARGET, incarnation: "42" }, { chooseFolder: false });
+  expect(h.calls).toEqual([
+    { account: "imap:jane@example.org", id: "7:INBOX", suggestedName: "Note", incarnation: "42" },
+  ]);
+});
+
 test("a chosen folder is the only destination the request names", async () => {
   const h = harness(merged(ALLOWED), { pick: "/home/jane/Exports" });
   const outcome = await exportMessage({ accountId: "outlook:jane@example.org", sourceId: "9:INBOX" }, { chooseFolder: true });

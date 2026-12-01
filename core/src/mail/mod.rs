@@ -13,6 +13,11 @@ pub use types::{
     ReadRequest, SendRequest,
 };
 
+/// The native desktop host registers its Open-folder pin registry here. Only
+/// Linux builds publish files, so only they carry live references.
+#[cfg(target_os = "linux")]
+pub use export::{PinSink, set_export_pin_sink};
+
 #[cfg(test)]
 pub(crate) mod tests;
 

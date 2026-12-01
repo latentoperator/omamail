@@ -34,16 +34,34 @@ pub(crate) fn platform_supported() -> bool {
     cfg!(target_os = "linux")
 }
 
-/// One committed export: the name that was published, and the object
-/// identities the writer verified. `dev`/`ino` let the desktop host re-check
-/// the very file and directory it wrote instead of trusting a path again.
+/// One committed export: the name that was published, and an opaque token
+/// naming the live references the writer pinned at publication. The desktop
+/// host's Open-folder check verifies the token instead of trusting a path.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Written {
     pub(crate) path: PathBuf,
-    pub(crate) file_dev: u64,
-    pub(crate) file_ino: u64,
-    pub(crate) directory_dev: u64,
-    pub(crate) directory_ino: u64,
+    pub(crate) export_token: String,
+}
+
+/// The desktop host's registry of live publication references: the token, the
+/// directory and file name that were published, and `O_PATH` descriptors to
+/// the very inode and directory the writer linked. Called once, on the
+/// blocking writer thread, after the non-replacing `linkat` succeeded. Holding
+/// the descriptors is what keeps the inode from being recycled, so a later
+/// same-name replacement cannot satisfy the Open-folder check.
+#[cfg(target_os = "linux")]
+pub type PinSink =
+    fn(&str, &std::path::Path, &std::ffi::OsStr, std::os::fd::OwnedFd, std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+static EXPORT_PIN_SINK: OnceLock<PinSink> = OnceLock::new();
+
+/// Register the process's Open-folder pin registry. The native desktop host
+/// calls this once at startup; a build without a host (`omamail serve`) simply
+/// keeps no references and its replies' tokens open nothing.
+#[cfg(target_os = "linux")]
+pub fn set_export_pin_sink(sink: PinSink) {
+    let _ = EXPORT_PIN_SINK.set(sink);
 }
 /// The file itself could not be created or written, or the committed path had
 /// no file name. A destination directory that is missing or unsafe is reported
@@ -238,11 +256,10 @@ pub(crate) fn write_unique_in(
     cancel: &Cancellation,
 ) -> Result<Written, &'static str> {
     use std::{
-        ffi::CString,
+        ffi::{CString, OsStr},
         fs::File,
         io::Write,
         os::fd::{AsRawFd, FromRawFd},
-        os::unix::fs::MetadataExt,
     };
     if cancel.is_cancelled() {
         return Err(CANCELLED);
@@ -251,10 +268,9 @@ pub(crate) fn write_unique_in(
         return Err(TIMED_OUT);
     }
     let dir_fd = dir.as_raw_fd();
-    // The directory identity is fixed by the open descriptor; capture it before
-    // the link so a metadata failure can never report a file that exists.
-    let dir_meta = dir.metadata().map_err(|_| WRITE_REFUSED)?;
-    let (directory_dev, directory_ino) = (dir_meta.dev(), dir_meta.ino());
+    // The token names the live references in the desktop host's registry. A
+    // failure here is still before any file exists.
+    let token = export_token()?;
     // O_TMPFILE creates an unnamed regular file in this directory. Without it
     // there is no private staging step, and this build refuses rather than
     // writing a name first and cleaning it up after a failure.
@@ -280,8 +296,11 @@ pub(crate) fn write_unique_in(
     {
         return Err(WRITE_REFUSED);
     }
-    let meta = staged.metadata().map_err(|_| WRITE_REFUSED)?;
-    let (file_dev, file_ino) = (meta.dev(), meta.ino());
+    // Pin the staged inode and the verified directory before the link: the
+    // descriptors keep either object from being recycled, and a failure here
+    // must not leave a published name behind.
+    let file_pin = pin_file(fd)?;
+    let dir_pin = pin_directory(dir_fd)?;
     let path = Path::new(filename);
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let suffix = path
@@ -319,12 +338,14 @@ pub(crate) fn write_unique_in(
             )
         };
         if linked == 0 {
+            // The host takes ownership of the live references; without a host
+            // (a CLI build) they are simply dropped and the token opens nothing.
+            if let Some(sink) = EXPORT_PIN_SINK.get() {
+                sink(&token, directory, OsStr::new(&candidate), file_pin, dir_pin);
+            }
             return Ok(Written {
                 path: directory.join(&candidate),
-                file_dev,
-                file_ino,
-                directory_dev,
-                directory_ino,
+                export_token: token,
             });
         }
         if std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists {
@@ -333,6 +354,78 @@ pub(crate) fn write_unique_in(
         return Err(WRITE_REFUSED);
     }
     Err(WRITE_REFUSED)
+}
+
+/// An opaque, unguessable token naming one export's live references. 256 bits
+/// from the kernel CSPRNG, hex encoded. A failure is a refusal before any file
+/// exists, never a weaker or guessable name.
+#[cfg(target_os = "linux")]
+fn export_token() -> Result<String, &'static str> {
+    use std::fmt::Write as _;
+    let mut bytes = [0u8; 32];
+    let mut filled = 0usize;
+    while filled < bytes.len() {
+        // SAFETY: the destination is valid for `bytes.len() - filled` bytes.
+        let n = unsafe {
+            libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
+        };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(WRITE_REFUSED);
+        }
+        filled += n as usize;
+    }
+    let mut token = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(token, "{byte:02x}");
+    }
+    Ok(token)
+}
+
+/// A live `O_PATH` reference to the staged inode. Reopening through the staged
+/// descriptor's own `/proc` link names exactly the inode the link publishes; it
+/// never resolves the destination path again.
+#[cfg(target_os = "linux")]
+fn pin_file(staged_fd: std::os::fd::RawFd) -> Result<std::os::fd::OwnedFd, &'static str> {
+    use std::{
+        ffi::CString,
+        os::fd::{FromRawFd, OwnedFd},
+    };
+    let source = CString::new(format!("/proc/self/fd/{staged_fd}")).map_err(|_| WRITE_REFUSED)?;
+    // SAFETY: `source` is NUL-terminated; O_PATH keeps a reference without
+    // granting I/O on the file.
+    let fd = unsafe { libc::open(source.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd >= 0 {
+        return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    // A kernel that cannot reopen through `/proc` still gets a live reference
+    // by duplicating the staged descriptor, which names the same inode.
+    let fd = unsafe { libc::fcntl(staged_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(WRITE_REFUSED);
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// A live `O_PATH` reference to the verified destination directory.
+#[cfg(target_os = "linux")]
+fn pin_directory(dir_fd: std::os::fd::RawFd) -> Result<std::os::fd::OwnedFd, &'static str> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: "." is resolved relative to the live, validated directory
+    // descriptor; O_PATH keeps a reference to the directory inode itself.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c".".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(WRITE_REFUSED);
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// The process-wide concurrency ceiling. Every dispatch in this backend
@@ -504,16 +597,16 @@ pub(crate) trait ExportAdapter: Send + Sync {
         &'a self,
         account: &'a super::Account,
         id: &'a str,
+        incarnation: Option<&'a str>,
         request_token: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, &'static str>> + Send + 'a>>;
 }
 
 /// Save one message. Only Outlook and generic IMAP have a raw-message path, so
 /// any other provider is refused before an account is touched. The result is
-/// `{path, filename, directory, bytes, fileDev, fileIno, directoryDev,
-/// directoryIno}` for the file that was committed; the identities are decimal
-/// strings so a 64-bit inode survives JSON, and they are never shown to the
-/// user.
+/// `{path, filename, directory, bytes, exportToken}` for the file that was
+/// committed; the token is an opaque name for the live references the writer
+/// pinned, never shown to the user.
 pub(crate) async fn export_with(
     request: ExportRequest,
     adapter: &impl ExportAdapter,
@@ -628,7 +721,12 @@ async fn run_export(
         _ = control.cancel.cancelled() => return Err(CANCELLED),
         result = tokio::time::timeout_at(
             deadline,
-            adapter.raw(&request.account, &request.id, &control.token),
+            adapter.raw(
+                &request.account,
+                &request.id,
+                request.incarnation.as_deref(),
+                &control.token,
+            ),
         ) => result.map_err(|_| TIMED_OUT)?.map_err(map_fetch_error)?,
     };
     // The transport already refuses an over-limit literal from its length
@@ -674,11 +772,9 @@ async fn run_export(
         "filename": filename,
         "directory": directory,
         "bytes": byte_count,
-        // The Open-folder path re-checks these instead of trusting the name.
-        "fileDev": written.file_dev.to_string(),
-        "fileIno": written.file_ino.to_string(),
-        "directoryDev": written.directory_dev.to_string(),
-        "directoryIno": written.directory_ino.to_string(),
+        // The desktop host's Open-folder check names this token; the writer's
+        // live references are the only thing it can open.
+        "exportToken": written.export_token,
     }))
 }
 
