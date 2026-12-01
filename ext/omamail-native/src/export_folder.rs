@@ -175,19 +175,24 @@ fn registry() -> MutexGuard<'static, Pins> {
 /// thread; the oldest pin is dropped once the registry is full.
 #[cfg(target_os = "linux")]
 pub(crate) fn publish(token: &str, directory: &Path, name: &OsStr, file: OwnedFd, dir: OwnedFd) {
-    let mut pins = registry();
-    if pins.len() >= REMEMBERED {
-        pins.pop_front();
-    }
-    pins.push_back((
-        token.to_owned(),
-        Arc::new(Pinned {
-            directory: directory.to_path_buf(),
-            name: name.to_os_string(),
-            file,
-            dir,
-        }),
-    ));
+    let pinned = Arc::new(Pinned {
+        directory: directory.to_path_buf(),
+        name: name.to_os_string(),
+        file,
+        dir,
+    });
+    let evicted = {
+        let mut pins = registry();
+        let evicted = match pins.len() >= REMEMBERED {
+            true => pins.pop_front(),
+            false => None,
+        };
+        pins.push_back((token.to_owned(), pinned));
+        evicted
+    };
+    // Closing the evicted pin's descriptors is filesystem work: it happens
+    // here, after the registry lock is released, never under it.
+    drop(evicted);
 }
 
 /// A descriptor this module opened, closed on every path out of the check.
@@ -222,17 +227,56 @@ fn identity_of(stat: &libc::stat) -> (u64, u64) {
 /// below reach the filesystem, and a slow mount must not also delay an
 /// unrelated export's handoff. The cloned pin keeps its descriptors, and
 /// therefore the inode, alive for the whole check even if it is evicted.
+/// Membership is what authorizes the open, so once the checks pass the
+/// registry is asked again: a token evicted while they ran is refused.
 #[cfg(target_os = "linux")]
 fn verify_pinned(token: &str) -> Result<PathBuf, &'static str> {
+    verify_pinned_around(token, &mut || {})
+}
+
+/// [`verify_pinned`], with `between` run after the filesystem checks and
+/// before the registry is asked again: the seam tests use to evict a token
+/// while its check is in flight. Production passes a no-op.
+#[cfg(target_os = "linux")]
+fn verify_pinned_around(token: &str, between: &mut dyn FnMut()) -> Result<PathBuf, &'static str> {
+    let pin = selected(token)?;
+    let folder = check_pinned(&pin)?;
+    between();
+    match still_pinned(token, &pin) {
+        true => Ok(folder),
+        false => Err(REFUSED),
+    }
+}
+
+/// The pin `token` names now, cloned out so the lock is held only for the
+/// lookup.
+#[cfg(target_os = "linux")]
+fn selected(token: &str) -> Result<Shared, &'static str> {
+    let pins = registry();
+    pins.iter()
+        .rev()
+        .find(|(name, _)| name == token)
+        .map(|(_, pin)| Arc::clone(pin))
+        .ok_or(REFUSED)
+}
+
+/// Whether `token` still names this very pin (the same shared object, not
+/// merely the same path). A brief lookup; no filesystem work under the lock.
+#[cfg(target_os = "linux")]
+fn still_pinned(token: &str, pin: &Shared) -> bool {
+    let pins = registry();
+    pins.iter()
+        .rev()
+        .find(|(name, _)| name == token)
+        .is_some_and(|(_, current)| Arc::ptr_eq(current, pin))
+}
+
+/// The filesystem half of [`verify_pinned`]: the recorded folder and file are
+/// still the objects `pin` holds. Runs without the registry lock.
+#[cfg(target_os = "linux")]
+fn check_pinned(pin: &Pinned) -> Result<PathBuf, &'static str> {
     use std::os::unix::ffi::OsStrExt;
 
-    let pin = {
-        let pins = registry();
-        let Some((_, pin)) = pins.iter().rev().find(|(name, _)| name == token) else {
-            return Err(REFUSED);
-        };
-        Arc::clone(pin)
-    };
     // The recorded directory path, opened as the directory itself, never a
     // link that takes its name.
     let directory = CString::new(pin.directory.as_os_str().as_bytes()).map_err(|_| REFUSED)?;
@@ -312,7 +356,18 @@ fn open_recorded(
     token: &str,
     start: &mut dyn FnMut(&Path) -> Result<(), &'static str>,
 ) -> Result<PathBuf, &'static str> {
-    let folder = verify_pinned(token)?;
+    open_recorded_around(token, &mut || {}, start)
+}
+
+/// [`open_recorded`], with `between` run while the check is in flight (after
+/// the filesystem checks, before the registry is asked again).
+#[cfg(all(test, target_os = "linux"))]
+fn open_recorded_around(
+    token: &str,
+    between: &mut dyn FnMut(),
+    start: &mut dyn FnMut(&Path) -> Result<(), &'static str>,
+) -> Result<PathBuf, &'static str> {
+    let folder = verify_pinned_around(token, between)?;
     start(&folder)?;
     Ok(folder)
 }
@@ -393,7 +448,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     mod linux {
-        use super::super::{REMEMBERED, install, open_recorded, publish, registry};
+        use super::super::{
+            REMEMBERED, install, open_recorded, open_recorded_around, publish, registry,
+        };
         use std::{
             fs,
             io::Write,
@@ -606,6 +663,43 @@ mod tests {
             let (result, started) = try_open(&format!("bound-{REMEMBERED}"));
             assert_eq!(result, Ok(dir.clone()));
             assert_eq!(started.len(), 1);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// A check that starts while its token is pinned but finishes after
+        /// the token was evicted is refused: the cloned pin keeps the objects
+        /// alive, but only membership authorizes the open. The control (no
+        /// eviction in flight) opens once.
+        #[test]
+        fn a_token_evicted_while_its_check_runs_is_refused_and_nothing_opens() {
+            let _pins = pins();
+            let dir = scratch("evicted-in-flight");
+            let file = exported(&dir, "statement.eml");
+            pin("in-flight", &file);
+            let mut started = Vec::new();
+            let result = open_recorded_around(
+                "in-flight",
+                &mut || {
+                    for n in 0..REMEMBERED {
+                        pin(&format!("in-flight-later-{n}"), &file);
+                    }
+                },
+                &mut |folder| {
+                    started.push(folder.to_owned());
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Err("export_refused"));
+            assert!(started.is_empty(), "an evicted token opened {started:?}");
+
+            pin("in-flight-control", &file);
+            let mut started = Vec::new();
+            let result = open_recorded_around("in-flight-control", &mut || {}, &mut |folder| {
+                started.push(folder.to_owned());
+                Ok(())
+            });
+            assert_eq!(result, Ok(dir.clone()));
+            assert_eq!(started, vec![dir.clone()]);
             fs::remove_dir_all(dir).unwrap();
         }
 
