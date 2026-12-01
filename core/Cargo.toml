@@ -9,6 +9,9 @@ default = ["agent"]
 agent = []
 standalone = ["agent"]
 integration-test-credentials = []
+# The native desktop crate's handoff test drives this build's real writer
+# without an account or a provider. Not part of the shipped surface.
+test-support = []
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
