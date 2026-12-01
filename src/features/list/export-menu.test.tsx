@@ -161,8 +161,11 @@ test("Ctrl+Shift+S back in the list saves the cursor's row, not the retained rea
   const { app, log } = await start();
   await app.press("id:message-row-0");
   await app.waitFor("id:reader-actions");
+  // The reader is the view: the list's own hints (Space selects a row) are not
+  // offered. `u` goes back, and the keyboard is in the list again.
+  expect(app.shows("text:select")).toBe(false);
   await app.keyboard.press("u");
-  await app.waitUntil(() => app.accessibility("id:message-row-0")?.selected !== true);
+  await app.waitFor("text:select");
   await app.keyboard.down("shift");
   await app.press("id:message-row-1");
   await app.keyboard.up("shift");
