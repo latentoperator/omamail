@@ -59,11 +59,20 @@ impl Session {
     // re-enter this dispatcher; embedding every provider future here overflowed
     // the worker stack in the real Quickshell large-request integration test.
     pub async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, &'static str> {
+        // `mail.exportEml` alone may retrieve raw message bytes. The internal
+        // IMAP fetch is not part of the public contract, so every spelling is
+        // refused here, before account resolution, credentials or a socket.
+        if method.eq_ignore_ascii_case("imap.rawmessage") {
+            return Err("unknown_method");
+        }
         #[cfg(not(all(feature = "agent", any(target_os = "macos", target_os = "linux"))))]
         if method.starts_with("agent.") {
             return Err("unknown_method");
         }
-        if matches!(method, "mail.list" | "mail.read" | "mail.act" | "mail.send") {
+        if matches!(
+            method,
+            "mail.list" | "mail.read" | "mail.act" | "mail.send" | "mail.exportEml"
+        ) {
             return Box::pin(self.mail_call(method, params)).await;
         }
         if matches!(method, "system.info" | "system.quit" | "providers.list") {

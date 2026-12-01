@@ -24,6 +24,8 @@ import { accountOf, allLoaded, anyHasMore, firstError, groupByAccount, mergeMess
 import { mailboxStore } from "../mailbox/store";
 import { openMovePicker } from "../mailbox/MessagePicker";
 import { toast } from "../../ui";
+import { exportPlatformWritable, refuseExportPlatform } from "../../mail/export/entry";
+import { exportMessage } from "../../mail/export/message";
 import { PendingFlags } from "../../mail/pendingFlags";
 import { bringToFront } from "../../shell/windowFocus";
 
@@ -648,6 +650,47 @@ export async function openInBrowser(id: string) {
   }
 }
 
+/**
+ * "Save as .eml" / Ctrl+Shift+S: exactly the one message `id`, in the account
+ * that owns it, never the ticked rows the other actions reach. Only a row the
+ * list is showing now can be saved: a single-account window's ids are
+ * unqualified, so an id with no row here — a retained cursor from an account a
+ * registry refresh removed, a menu left open, a stale list — must ask for
+ * nothing rather than resolve against whichever account is current. The
+ * platform is checked here so a desktop that cannot write files says so
+ * without a request; E5 refuses a provider without exact bytes before it asks
+ * the backend either. The subject only hints the file name (Rust reduces it).
+ */
+export function saveAsEml(id: string, chooseFolder: boolean): boolean {
+  const rowId = String(id ?? "");
+  if (rowId === "") return false;
+  const row = untracked(() => M.summariesById(messagesSignal(), [rowId])[0] ?? null);
+  if (!row) return false;
+  // The row's own owner and source id, read before anything can wait. In a
+  // merged list the row carries its account; a single-account row's id is that
+  // account's own.
+  const owner = untracked(() => {
+    const accountId = String(row.accountId ?? "");
+    return accountId !== ""
+      ? { accountId, sourceId: String(row.sourceId ?? row.id) }
+      : { accountId: app.accountId(), sourceId: String(row.id ?? "") };
+  });
+  if (owner.accountId === "" || owner.sourceId === "") return false;
+  if (!untracked(exportPlatformWritable)) return refuseExportPlatform();
+  void exportMessage(
+    {
+      accountId: owner.accountId,
+      sourceId: owner.sourceId,
+      suggestedName: String(row.subject ?? ""),
+      // The row's own mailbox observation: export refuses if the mailbox has
+      // since been recreated, rather than saving whatever UID now names.
+      ...(row.incarnation ? { incarnation: row.incarnation } : {}),
+    },
+    { chooseFolder },
+  );
+  return true;
+}
+
 /** "Mark these read" (the app menu): Qt's `markAllRead`. It marks the
  * unread rows that are loaded, not every message the mailbox holds (Qt's menu
  * says "these" for that reason), each mailbox on its own in a unified list,
@@ -932,11 +975,14 @@ export const listStore = {
   estimate: () => estimateSignal(),
   view: listView,
   ownerOf,
+  /** The provider of the account a row belongs to, "" when it is not set up. */
+  providerOf: (id: string) => accountById(ownerOf(id).accountId)?.provider ?? "",
   rowFor: (id: string) => M.summariesById(messagesSignal(), [id])[0] ?? null,
   capabilitiesFor: (id: string) => {
     const account = accountById(ownerOf(id).accountId);
     return capabilitiesOf(account ? account.provider : "gmail");
   },
+  saveAsEml,
   menuTarget: () => menuTargetSignal(),
   setMenuTarget: (id: string) => menuTargetSignal.set(id),
   refresh,

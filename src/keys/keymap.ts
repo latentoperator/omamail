@@ -85,6 +85,10 @@ export const BINDINGS: readonly Binding[] = [
     group: "Acting", label: "Move to", hint: { list: "move to", reader: "move to" },
     hintNeedsSelection: true, hintUnavailableId: "move" },
   { id: "openInBrowser", keys: ["b"], contexts: MAIL, group: "Acting", label: "Open in browser" },
+  // The Qt client's MessageActions.exportEmlFor: one message, the one the
+  // list cursor or the open reader is on (never a ticked selection). The
+  // provider and platform gates live at the entry points (src/mail/export/entry.ts).
+  { id: "saveAsEml", keys: ["Ctrl+Shift+S"], contexts: MAIL, group: "Acting", label: "Save as .eml" },
   { id: "markRead", keys: ["Shift+I"], contexts: MAIL, group: "Acting", label: "Mark read" },
   { id: "markUnread", keys: ["Shift+U"], contexts: MAIL, group: "Acting", label: "Mark unread" },
   { id: "toggleCheck", keys: ["x", "Space"], contexts: MAIL,

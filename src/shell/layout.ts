@@ -66,6 +66,15 @@ export function sidebarVisible(state: BodyState): boolean {
   return state.mode !== "compact" && !state.showPage && !state.composing;
 }
 
+/** The reader's bottom action bar is on screen: a message is open in the
+ * reading pane. A phone's one is left out: its reader stacks over the phone
+ * toolbar, and Save as .eml is a desktop command. */
+export function readerActionsVisible(state: BodyState, phone = false): boolean {
+  if (phone || !state.readerOpen) return false;
+  const body = bodyFor(state);
+  return body === "split" || body === "reader";
+}
+
 /** The status bar's sidebar switch follows the sidebar. */
 export const railToggleVisible = sidebarVisible;
 

@@ -8,6 +8,7 @@ import { untracked } from "nsh";
 import { app } from "../../app/store";
 import * as M from "../../mail/listModel";
 import { MenuItem, MenuLabel, MenuSeparator } from "../../ui";
+import { canSaveAsEml } from "../../mail/export/entry";
 import { assistant } from "../assistant/store";
 import { openCompose } from "../compose/store";
 import { listStore } from "./store";
@@ -40,6 +41,10 @@ export function RowMenu() {
   const trashed = () => M.allInTrash(rows(), view());
   const allUnread = () => rows().length > 0 && rows().every((r) => r.unread);
   const star = () => M.starActionFor(rows());
+  /** Save as .eml: the provider serves exact bytes and this desktop writes them.
+   * A stale target keeps the row visible but inert, as every other row does. */
+  const exportable = () => !plural() && (gone() || canSaveAsEml(listStore.providerOf(target())));
+  const save = (chooseFolder: boolean) => guarded((id) => listStore.saveAsEml(id, chooseFolder));
 
   return (
     <>
@@ -97,6 +102,13 @@ export function RowMenu() {
       />
       <If when={caps().web && !plural()}>
         <MenuItem label="Open in browser..." shortcut="b" disabled={gone()} onSelect={guarded((id) => void listStore.openInBrowser(id))} />
+      </If>
+      {/* One message, the one this menu was opened for: never the ticked
+          rows. "to folder..." asks for a folder before anything is written. */}
+      <If when={exportable()}>
+        <MenuSeparator />
+        <MenuItem label="Save as .eml" shortcut="mod-shift-s" disabled={gone()} onSelect={save(false)} />
+        <MenuItem label="Save as .eml to folder..." disabled={gone()} onSelect={save(true)} />
       </If>
     </>
   );

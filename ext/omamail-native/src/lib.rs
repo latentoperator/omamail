@@ -8,6 +8,7 @@
 mod analytics;
 mod diagnostics;
 mod entry;
+mod export_folder;
 mod mail_client;
 mod worker;
 
@@ -18,7 +19,10 @@ use nsh_core::prelude::*;
 #[native_module("omamail-native")]
 fn native(registry: &mut Registry) {
     entry::keep();
+    // Pin published exports before anything can ask to open one.
+    export_folder::install();
     registry.module::<Backend>();
+    registry.module::<export_folder::ExportFolder>();
     registry.module::<diagnostics::Diagnostics>();
     registry.module::<mail_client::MailClient>();
 }

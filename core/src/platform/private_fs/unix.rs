@@ -279,6 +279,26 @@ fn ensure_mode(file: &File, metadata: &std::fs::Metadata, mode: u32) -> Result<(
         .map_err(|_| "cache_unavailable")
 }
 
+/// Validate a newly created private file before writing sensitive bytes to it.
+/// Mode bits alone do not constrain inherited allow ACLs, and a hard link or a
+/// foreign owner must never receive the message. `links` is the link count the
+/// caller created the file with: an exclusive-create name has one, while an
+/// `O_TMPFILE` staging inode has none until it is published. Linux is the only
+/// platform that writes exported mail today; the other unix targets refuse in
+/// `mail::export` before any file exists.
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_private_file(file: &File, links: u64) -> Result<()> {
+    let metadata = file.metadata().map_err(|_| "cache_unavailable")?;
+    if !metadata.is_file()
+        || metadata.nlink() != links
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("cache_unsafe_path");
+    }
+    validate_acl(file, true)
+}
+
 pub(crate) fn regular_readonly(dir: &File, name: &str) -> Result<Option<File>> {
     let name = cstr(name.as_ref())?;
     let fd = unsafe {

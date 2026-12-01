@@ -35,6 +35,8 @@ export const RESOURCE: Record<string, any> = {
   nativeSummary: {
     id: "m1", subject: "Quarterly report", from: { name: "Ann Lee", email: "ann@example.com", display: "Ann Lee" },
     to: [{ email: "jane@example.com" }], fullTime: "Nov 27, 2026 09:30", unread: false, starred: false,
+    // The mailbox incarnation the read observed; an IMAP export must carry it.
+    incarnation: "1",
   },
   payload: {
     headers: [

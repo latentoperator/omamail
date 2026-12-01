@@ -49,6 +49,14 @@ const VISIBLE = 3;
 const PHONE_GUTTER = 12;
 const PHONE_TOOLBAR = 44;
 const WIDTH = 340;
+/** Clear of the window's foot. */
+const GUTTER = 16;
+/**
+ * Clear of the reader's bottom action bar (44) and the status line under it
+ * (28), with a gap: a notice that names what a control just did must not
+ * cover that control. Written in base-14 points, as the bars are.
+ */
+const TOAST_ABOVE_TOOLBAR = 80;
 const TICK_MS = 50;
 const DURATION = 140; // nsh-omarchy DURATION_BASE
 const FAST = "duration-[90ms]"; // DURATION_FAST
@@ -197,6 +205,12 @@ function motion(): ToastMotion {
 
 export interface ToasterProps {
   testID?: string;
+  /**
+   * The reader's bottom action bar is on screen: toasts sit above it rather
+   * than over the controls it holds (the save button among them). A function,
+   * because the window's layout changes while it is open.
+   */
+  aboveToolbar?: () => boolean;
 }
 
 /**
@@ -233,7 +247,7 @@ export function Toaster(props: ToasterProps) {
         touch
           ? // Its safe-area padding lies over the toolbar: only the toasts take touches.
             { left: PHONE_GUTTER, right: PHONE_GUTTER, bottom: PHONE_TOOLBAR + PHONE_GUTTER, pointerEvents: "box-none" }
-          : { right: scaled(16), bottom: scaled(16), width: scaled(WIDTH), maxWidth: "100%" }
+          : { right: scaled(GUTTER), bottom: scaled(props.aboveToolbar?.() ? TOAST_ABOVE_TOOLBAR : GUTTER), width: scaled(WIDTH), maxWidth: "100%" }
       }
     >
       <ToastStack

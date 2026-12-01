@@ -1,11 +1,41 @@
 use super::Session;
-use crate::mail::{ActRequest, ListRequest, Provider, ReadRequest, SendRequest};
+use crate::mail::{ActRequest, ExportRequest, ListRequest, Provider, ReadRequest, SendRequest};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 
 #[cfg(test)]
 #[path = "mail_action_tests.rs"]
 mod action_tests;
+
+/// Supplies the IMAP raw-message retrieval to the export service. Credentials
+/// are resolved by the IMAP layer from the account id, as every other provider
+/// call does, so no secret passes through the export path.
+struct ProviderExport;
+
+impl crate::mail::export::ExportAdapter for ProviderExport {
+    fn raw<'a>(
+        &'a self,
+        account: &'a crate::mail::Account,
+        id: &'a str,
+        incarnation: Option<&'a str>,
+        request_token: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, &'static str>> + Send + 'a>> {
+        Box::pin(async move {
+            let (uid, folder) = crate::providers::imap::message_id(id)?;
+            // The token names this fetch in the IMAP cancel registry, so
+            // dropping the export (or a disconnect) stops the socket read. The
+            // retrieval is a typed Rust call: raw bytes never cross JSON-RPC.
+            crate::providers::imap::fetch_for_export(
+                &account.id,
+                uid as u64,
+                &folder,
+                incarnation,
+                request_token,
+            )
+            .await
+        })
+    }
+}
 
 // The send-as list of a mailbox whose identities live in its account entry
 // rather than on a server: the mailbox's own address first, under the sender
@@ -410,6 +440,30 @@ impl Session {
                     &request,
                     &AccountActionLookup { session: self },
                     &ProviderMutation { session: self },
+                )
+                .await
+            }
+            "mail.exportEml" => {
+                // A platform that cannot write refuses before the account
+                // registry, credentials or any adapter work, so it reports the
+                // platform error even when the mailbox is offline.
+                if !crate::mail::export::platform_supported() {
+                    return Err(crate::mail::export::PLATFORM_UNSUPPORTED);
+                }
+                let request = ExportRequest::try_from(params)?;
+                let refusals = crate::account::refusals_readonly(&request.account.id)?;
+                let downloads = match &request.directory {
+                    Some(chosen) => chosen.clone(),
+                    None => crate::platform::dirs::AppDirs::discover()?.downloads,
+                };
+                let control = crate::mail::export::ExportControl::new();
+                crate::mail::export::export_with(
+                    request,
+                    &ProviderExport,
+                    &downloads,
+                    &refusals,
+                    crate::mail::export::process_limits(),
+                    &control,
                 )
                 .await
             }

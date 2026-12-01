@@ -15,8 +15,9 @@ import { AssistantDock } from "../features/assistant";
 import { CalendarService, CalendarView } from "../features/calendar";
 import { ComposeSurface, openCompose } from "../features/compose";
 import { MessageList } from "../features/list";
+import { listStore } from "../features/list/store";
 import { MailboxSidebar, MailboxTabs, mailboxStore } from "../features/mailbox";
-import { Reader } from "../features/reader";
+import { Reader, saveOpenMessage } from "../features/reader";
 import { SettingsPage, settings } from "../features/settings";
 import { keyReport, registerCommand } from "../keys/commands";
 import { keyContext, mouseBack, useKeyRouter } from "../keys/router";
@@ -25,7 +26,7 @@ import { ConfirmHost, cx, DURATION, FILL, SplitPane, SplitPanel, Toaster, touchU
 import { Header } from "./Header";
 import { EdgeSwipeBack, MobileNavBar, MobileToolbar } from "./MobileNav";
 import { migrateLegacyMailClient, startLaunchLinks } from "./launch";
-import { bodyFor, LIST, listWidthFor, modeFor, SIDEBAR, sidebarVisible, sidebarWidthFor, type BodyState } from "./layout";
+import { bodyFor, LIST, listWidthFor, modeFor, readerActionsVisible, SIDEBAR, sidebarVisible, sidebarWidthFor, type BodyState } from "./layout";
 import { animateNextLayout } from "./motion";
 import { ShortcutHelp } from "./ShortcutHelp";
 import { hidesOnClose } from "./windowFocus";
@@ -67,6 +68,21 @@ export function Shell(props: ShellProps) {
     animateNextLayout();
     app.toggleSidebar();
   });
+  // Ctrl+Shift+S saves one message: the reader's open member while the reader
+  // is the view, else the list's cursor row. Registered once here, by the key
+  // context, so a reader left mounted behind the list (the split view) cannot
+  // answer the key with the message the person has gone back from. The list
+  // route names the cursor only, never the retained reader's selection: that
+  // selection can outlive its account, and the list must find a row of its own
+  // before it saves anything.
+  registerCommand("saveAsEml", () => {
+    if (keyContext() === "reader") {
+      saveOpenMessage(false);
+      return;
+    }
+    const id = untracked(() => app.cursorId());
+    if (id !== "") listStore.saveAsEml(id, false);
+  });
 
   // A phone keeps its one column on its side too (compact height: UIKit's
   // trait on iOS, so an iPad is never one): three panes at a landscape
@@ -85,6 +101,12 @@ export function Shell(props: ShellProps) {
   // A phone: one column and touch. A tablet or a desktop window this narrow
   // keeps the desktop's chrome; a Linux phone opts in (ui/touch.ts).
   const phone = () => touchUI() && compact();
+  // The reader's message actions sit on the pane's lower edge, at the window's
+  // right end where toasts show: the Toaster lifts over them there, so a notice
+  // never covers the control it is about. A phone is left to the Toaster's own
+  // toolbar placement; Save as .eml is a desktop command, so its card is not
+  // shown there.
+  const readerToolbar = () => readerActionsVisible(state(), phone());
 
   // The phone's screens slide as a navigation stack does: a pushed screen
   // (the reader, Settings) comes in from the trailing edge, and going back
@@ -202,7 +224,7 @@ export function Shell(props: ShellProps) {
       <ShortcutHelp />
       {/* Reminders, the event composer and delete confirm, on every page. */}
       <CalendarService />
-      <Toaster />
+      <Toaster aboveToolbar={readerToolbar} />
       {/* Where ui confirm() asks: the main window only, not compose's. */}
       <ConfirmHost />
     </View>

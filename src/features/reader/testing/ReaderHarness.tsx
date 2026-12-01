@@ -5,7 +5,7 @@
 // harness asks its mailbox check once, as accounts does at sign-in.
 // `harness.compact` stands the reader alone, as the shell's one-column
 // layout does: Back clears the selection.
-import { mount, signal, Storage } from "nsh";
+import { mount, signal, Storage, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { app } from "../../../app/store";
 import { Omarchy } from "../../../ui";
@@ -17,7 +17,10 @@ import { Reader } from "../index";
 mount(() => {
   Omarchy.followSystem();
   const compact = signal(false);
+  // A narrow reader pane in a wide window (`harness.pane`): the compact bar.
+  const pane = signal(0);
   void Storage.getItem("harness.compact").then((v) => compact.set(v === "1"));
+  void Storage.getItem("harness.pane").then((v) => pane.set(Math.max(0, Number(v) || 0)));
   void Storage.getItem("harness.provider").then((provider) => {
     app.setAccounts([{ id: "jane@example.com", email: "jane@example.com", provider: provider || "gmail", label: "Jane" }]);
     app.openAccount("jane@example.com");
@@ -30,10 +33,10 @@ mount(() => {
   return (
     <Window id="main" title="Reader" defaultSize={{ width: 900, height: 760 }}>
       {() => (
-        <>
+        <View class="flex-1" style={pane() > 0 ? { width: pane() } : undefined}>
           <Reader onBack={compact() ? () => app.select("") : undefined} />
           <MovePicker />
-        </>
+        </View>
       )}
     </Window>
   );

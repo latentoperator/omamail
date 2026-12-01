@@ -230,6 +230,12 @@ fn validity(data: &[u8]) -> Result<u32> {
     selected_number(data, "UIDVALIDITY")
 }
 
+/// The mailbox incarnation a selection reply reports. The read, search and
+/// export paths share this parser so one UIDVALIDITY means one thing.
+pub(super) fn validity_of(data: &[u8]) -> Result<u32> {
+    validity(data)
+}
+
 fn selected_number(data: &[u8], wanted: &str) -> Result<u32> {
     for row in nodes(data)? {
         if row.len() >= 3 && row[0].is("*") && row[1].is("OK") {
@@ -258,6 +264,7 @@ async fn step(
     let (mut wire, key) = acquire(p).await?;
     let selected = command(&mut wire, &format!("SELECT {}", quote(&folder.name)?)).await?;
     let current = validity(&selected)?;
+    super::remember_validity(p, &folder.name, &selected);
     if folder.validity.is_some_and(|old| old != current)
         || after.is_some_and(|a| a.folder == folder.name && a.validity != current)
     {
@@ -363,7 +370,7 @@ async fn inventory(wire: &mut Wire, ceiling: u32) -> Result<Vec<u32>> {
     )
     .await?;
     let mut uids = BTreeSet::new();
-    response_each(wire, "O1", false, |record| {
+    response_each(wire, "O1", false, LIMIT, |record| {
         uids.extend(
             fetched_dates(record)?
                 .into_keys()

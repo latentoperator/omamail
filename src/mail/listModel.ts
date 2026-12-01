@@ -40,6 +40,10 @@ export interface Summary {
   thread?: ThreadBlock | null;
   /** Content direction of the subject, when the backend resolved one. */
   direction?: string;
+  /** The mailbox incarnation the row was read under (IMAP UIDVALIDITY), when
+   * the provider named one. It travels with the row so an export compares the
+   * selected message's own mailbox, never a newer folder record. */
+  incarnation?: string;
   /** Unified rows: the owning account, its own id and the mailbox label drawn. */
   accountId?: string;
   sourceId?: string;

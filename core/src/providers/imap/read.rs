@@ -1,36 +1,48 @@
 //! Mailbox discovery, UID search and MIME reads. No protocol is interpreted by QML.
 use super::*;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 mod search;
 #[derive(Clone, Debug, PartialEq)]
-enum Node {
+pub(super) enum Node {
     Text(Vec<u8>),
+    /// A length-framed `{n}\r\n…` literal. Distinct from `Text` so a caller
+    /// that needs the original bytes can refuse an atom or quoted string that
+    /// merely looks like them.
+    Literal(Vec<u8>),
     List(Vec<Node>),
     End,
 }
 impl Node {
-    fn text(&self) -> &[u8] {
-        if let Self::Text(t) = self { t } else { b"" }
+    pub(super) fn text(&self) -> &[u8] {
+        match self {
+            Self::Text(t) | Self::Literal(t) => t,
+            _ => b"",
+        }
     }
-    fn is(&self, value: &str) -> bool {
+    pub(super) fn is(&self, value: &str) -> bool {
         self.text().eq_ignore_ascii_case(value.as_bytes())
     }
-    fn number(&self) -> Option<u32> {
+    pub(super) fn number(&self) -> Option<u32> {
         std::str::from_utf8(self.text())
             .ok()?
             .parse::<u32>()
             .ok()
             .filter(|n| *n > 0)
     }
-    fn list(&self) -> &[Node] {
+    pub(super) fn list(&self) -> &[Node] {
         if let Self::List(v) = self { v } else { &[] }
+    }
+    /// Whether this node was a length-framed literal rather than an atom or a
+    /// quoted string.
+    pub(super) fn is_literal(&self) -> bool {
+        matches!(self, Self::Literal(_))
     }
     fn string(&self) -> Result<String> {
         String::from_utf8(self.text().to_vec()).map_err(|_| "imap_invalid_response")
     }
 }
-fn nodes(data: &[u8]) -> Result<Vec<Vec<Node>>> {
+pub(super) fn nodes(data: &[u8]) -> Result<Vec<Vec<Node>>> {
     fn parse(
         data: &[u8],
         at: &mut usize,
@@ -115,7 +127,7 @@ fn nodes(data: &[u8]) -> Result<Vec<Vec<Node>>> {
                     if n > data.len() - *at {
                         return Err("imap_invalid_response");
                     }
-                    out.push(Node::Text(data[*at..*at + n].to_vec()));
+                    out.push(Node::Literal(data[*at..*at + n].to_vec()));
                     *at += n;
                 }
                 _ => {
@@ -175,6 +187,46 @@ pub(super) async fn invalidate() {
     BOXES.get_or_init(Default::default).lock().await.clear();
 }
 static BOXES: OnceLock<tokio::sync::Mutex<Vec<Cached>>> = OnceLock::new();
+
+/// The mailbox incarnation this process last observed for one account folder.
+/// A UID only names a message inside one incarnation: after a mailbox is
+/// recreated, its UIDVALIDITY changes and the same numeric UID can name
+/// different bytes. This record is the latest observation for a folder; a
+/// message instead carries its own, the UIDVALIDITY on the connection that
+/// read it, and export compares against that. Records are only written from a
+/// reply this process actually read, and only for a selected folder.
+static VALIDITY: OnceLock<std::sync::Mutex<HashMap<String, u32>>> = OnceLock::new();
+
+fn validity_key(p: &Value, folder: &str) -> String {
+    format!("{}\n{folder}", p["accountId"].as_str().unwrap_or(""))
+}
+
+fn validity_records() -> &'static std::sync::Mutex<HashMap<String, u32>> {
+    VALIDITY.get_or_init(Default::default)
+}
+
+/// Remember the selected folder's UIDVALIDITY from a `SELECT` or `EXAMINE`
+/// reply. A reply that does not carry one changes nothing: the previous record
+/// stands, and export refuses when there is no record at all.
+pub(super) fn remember_validity(p: &Value, folder: &str, data: &[u8]) {
+    let Ok(current) = uid_validity(data) else {
+        return;
+    };
+    let mut records = validity_records()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if records.len() >= 4096 {
+        records.clear();
+    }
+    records.insert(validity_key(p, folder), current);
+}
+
+/// The mailbox UIDVALIDITY a selection reply reported. This is the one parser
+/// the read, search and export paths share.
+pub(super) fn uid_validity(data: &[u8]) -> Result<u32> {
+    search::validity_of(data)
+}
+
 fn cache_key(p: &Value) -> String {
     json!([p["settings"], p["credential"], p["oauth"]]).to_string()
 }
@@ -497,7 +549,8 @@ async fn list(w: &mut Wire, p: &Value, boxes: &Mailboxes) -> Result<Value> {
         .min(10_000_000);
     let (folder, criteria) = query(p["query"].as_str().unwrap_or(""))?;
     let folder = resolve(boxes, &folder)?;
-    command(w, &format!("SELECT {}", quote(&folder)?)).await?;
+    let selected = command(w, &format!("SELECT {}", quote(&folder)?)).await?;
+    remember_validity(p, &folder, &selected);
     let mut found = Vec::new();
     let mut ceiling = None;
     if let Some(token) = p["continuation"].as_str() {
@@ -663,7 +716,13 @@ fn snippet(payload: &Value) -> String {
         .and_then(|parts| parts.iter().map(snippet).find(|text| !text.is_empty()))
         .unwrap_or_default()
 }
-fn parse_messages(data: &[u8], folder: &str, full: bool, boxes: &Mailboxes) -> Result<Vec<Value>> {
+fn parse_messages(
+    data: &[u8],
+    folder: &str,
+    full: bool,
+    boxes: &Mailboxes,
+    incarnation: Option<u32>,
+) -> Result<Vec<Value>> {
     let mut result = Vec::new();
     for row in nodes(data)? {
         if row.len() < 4 || !row[0].is("*") || !row[2].is("FETCH") {
@@ -706,7 +765,14 @@ fn parse_messages(data: &[u8], folder: &str, full: bool, boxes: &Mailboxes) -> R
         // The IMAP transport already bounds a whole response at `LIMIT`, so a full
         // read may carry a message with attachments larger than `MAX_MESSAGE`.
         let payload = crate::message::parse_up_to(raw, LIMIT)?;
-        result.push(json!({"id":format!("{uid}:{folder}"),"threadId":format!("{uid}:{folder}"),"labelIds":flags_labels(&flags,folder,boxes),"internalDate":date,"sizeEstimate":size,"snippet":if full{snippet(&payload)}else{String::new()},"payload":payload}));
+        let mut row = json!({"id":format!("{uid}:{folder}"),"threadId":format!("{uid}:{folder}"),"labelIds":flags_labels(&flags,folder,boxes),"internalDate":date,"sizeEstimate":size,"snippet":if full{snippet(&payload)}else{String::new()},"payload":payload});
+        // The incarnation this row was read under, from this connection's own
+        // `SELECT`. It travels with the row so an export compares the selected
+        // message's mailbox, never the folder's latest process-wide record.
+        if let Some(incarnation) = incarnation {
+            row["incarnation"] = json!(incarnation.to_string());
+        }
+        result.push(row);
     }
     Ok(result)
 }
@@ -758,7 +824,9 @@ async fn messages(p: &Value) -> Result<Value> {
     let futures = groups.into_iter().map(|(folder, uids)| async move {
         let (mut w, key) = acquire(p).await?;
         let boxes = mailboxes(&mut w, p).await?;
-        command(&mut w, &format!("SELECT {}", quote(&folder)?)).await?;
+        let selected = command(&mut w, &format!("SELECT {}", quote(&folder)?)).await?;
+        let incarnation = uid_validity(&selected).ok();
+        remember_validity(p, &folder, &selected);
         let set = uids
             .iter()
             .map(u32::to_string)
@@ -775,9 +843,11 @@ async fn messages(p: &Value) -> Result<Value> {
         )
         .await?;
         release(w, key).await;
-        tokio::task::spawn_blocking(move || parse_messages(&data, &folder, full, &boxes))
-            .await
-            .map_err(|_| "worker_failed")?
+        tokio::task::spawn_blocking(move || {
+            parse_messages(&data, &folder, full, &boxes, incarnation)
+        })
+        .await
+        .map_err(|_| "worker_failed")?
     });
     use futures_util::StreamExt;
     let mut results = futures_util::stream::iter(futures).buffer_unordered(4);

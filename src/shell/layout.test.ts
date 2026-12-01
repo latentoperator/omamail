@@ -45,6 +45,20 @@ test("the body and the sidebar", () => {
   expect(layout.sidebarVisible(state({ composing: true }))).toBe(false);
 });
 
+test("the reader's bottom actions are on screen only with a message open", () => {
+  // The split keeps the reading pane beside the list: its bar is there only
+  // when a message is open in it.
+  expect(layout.readerActionsVisible(state({ readerOpen: true }))).toBe(true);
+  expect(layout.readerActionsVisible(state({}))).toBe(false);
+  expect(layout.readerActionsVisible(state({ mode: "compact", readerOpen: true }))).toBe(true);
+  expect(layout.readerActionsVisible(state({ mode: "compact" }))).toBe(false);
+  expect(layout.readerActionsVisible(state({ showPage: true, readerOpen: true }))).toBe(false);
+  expect(layout.readerActionsVisible(state({ composing: true, readerOpen: true }))).toBe(false);
+  expect(layout.readerActionsVisible(state({ calendarVisible: true, readerOpen: true }))).toBe(false);
+  // A phone's reader bar is not the desktop bar the Toaster lifts over.
+  expect(layout.readerActionsVisible(state({ mode: "compact", readerOpen: true }), true)).toBe(false);
+});
+
 test("the shortcut sheet's columns", () => {
   expect(layout.helpColumnCount(300)).toBe(1);
   expect(layout.helpColumnCount(720)).toBe(2);
