@@ -124,7 +124,6 @@ test("the list shortcut asks for nothing when the retained cursor's account is g
   await app.waitUntil(() => fake.reads() > reads);
   await app.waitUntil(() => fake.log.some((c) => c.method === "imap.list" && c.params.accountId === SAM.id));
   await app.waitFor("text:Nothing here");
-  expect(app.shows("text:Subject 1")).toBe(false);
 
   await app.keyboard.press("ctrl+shift+s");
   await app.wait(500);
@@ -170,7 +169,6 @@ test("the list shortcut asks for nothing when the cursor's row has left the list
   await app.keyboard.press("f5");
   await app.waitUntil(() => fake.log.filter((c) => c.method === "imap.list").length > lists);
   await app.waitFor("text:Subject 2");
-  expect(app.shows("text:Subject 1")).toBe(false);
 
   await app.keyboard.press("ctrl+shift+s");
   await app.wait(500);

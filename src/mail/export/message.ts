@@ -249,6 +249,7 @@ const EXPORT_ERRORS: Record<string, string> = {
   mail_export_too_large: "This message is larger than 25 MB, so it was not saved",
   mail_export_message_missing: "That message is no longer on the server",
   mail_export_message_invalid: "That message cannot be saved as .eml",
+  mail_export_message_stale: "That message's mailbox has changed since it was read, so nothing was saved",
   mail_export_incomplete: "The mail server sent an incomplete message, so nothing was saved",
   mail_export_fetch_failed: "The mail server could not send the message, so nothing was saved",
   mail_export_in_flight: "Already saving a message as .eml",
