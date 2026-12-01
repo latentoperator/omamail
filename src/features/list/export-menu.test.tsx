@@ -12,6 +12,7 @@ function resource(n: number) {
   return {
     id: `${n}:INBOX`, subject: `Subject ${n}`, snippet: `Snippet ${n}`, dateMs: NOW - n * 60000,
     from: { name: `Sender ${n}`, email: `s${n}@example.com` }, unread: false, labelIds: ["INBOX"],
+    incarnation: "1",
   };
 }
 
@@ -44,7 +45,7 @@ function backend(fake: Fake) {
               return {
                 result: {
                   nativeContent: { body: { text: "Body", source: "text", bodyDirection: "ltr" }, attachments: [] },
-                  nativeSummary: { subject: "Subject 1" },
+                  nativeSummary: { subject: "Subject 1", incarnation: "1" },
                   nativeRender: null,
                   hasHtml: false,
                 },
@@ -99,7 +100,7 @@ test("the row menu saves the right-clicked message, never the ticked rows", asyn
   await app.waitFor("text:Save as .eml");
   await app.press("text:Save as .eml");
   await app.waitUntil(() => exported(log).length === 1);
-  expect(exported(log)[0].params).toEqual({ account: "imap:jane@example.com", id: "2:INBOX", suggestedName: "Subject 2" });
+  expect(exported(log)[0].params).toEqual({ account: "imap:jane@example.com", id: "2:INBOX", suggestedName: "Subject 2", incarnation: "1" });
 });
 
 test("a ticked selection gets no export row, since one press could only save one message", async () => {
@@ -121,7 +122,7 @@ test("Save as .eml to folder... asks for a folder and writes there", async () =>
   await app.press("text:Save as .eml to folder...");
   await app.waitUntil(() => exported(log).length === 1);
   expect(exported(log)[0].params).toEqual({
-    account: "imap:jane@example.com", id: "1:INBOX", suggestedName: "Subject 1", directory: "/home/jane/Exports",
+    account: "imap:jane@example.com", id: "1:INBOX", suggestedName: "Subject 1", incarnation: "1", directory: "/home/jane/Exports",
   });
 });
 
@@ -140,7 +141,7 @@ test("Ctrl+Shift+S in the list saves the cursor's message", async () => {
   await app.keyboard.press("escape");
   await app.keyboard.press("ctrl+shift+s");
   await app.waitUntil(() => exported(log).length === 1);
-  expect(exported(log)[0].params).toEqual({ account: "imap:jane@example.com", id: "1:INBOX", suggestedName: "Subject 1" });
+  expect(exported(log)[0].params).toEqual({ account: "imap:jane@example.com", id: "1:INBOX", suggestedName: "Subject 1", incarnation: "1" });
 });
 
 test("Ctrl+Shift+S in the reader saves the message it shows", async () => {
@@ -149,7 +150,7 @@ test("Ctrl+Shift+S in the reader saves the message it shows", async () => {
   await app.waitFor("id:reader-actions");
   await app.keyboard.press("ctrl+shift+s");
   await app.waitUntil(() => exported(log).length === 1);
-  expect(exported(log)[0].params).toEqual({ account: "imap:jane@example.com", id: "1:INBOX", suggestedName: "Subject 1" });
+  expect(exported(log)[0].params).toEqual({ account: "imap:jane@example.com", id: "1:INBOX", suggestedName: "Subject 1", incarnation: "1" });
 });
 
 test("Ctrl+Shift+S back in the list saves the cursor's row, not the retained reader", async () => {
@@ -171,7 +172,7 @@ test("Ctrl+Shift+S back in the list saves the cursor's row, not the retained rea
   await app.keyboard.up("shift");
   await app.keyboard.press("ctrl+shift+s");
   await app.waitUntil(() => exported(log).length === 1);
-  expect(exported(log)[0].params).toEqual({ account: "imap:jane@example.com", id: "2:INBOX", suggestedName: "Subject 2" });
+  expect(exported(log)[0].params).toEqual({ account: "imap:jane@example.com", id: "2:INBOX", suggestedName: "Subject 2", incarnation: "1" });
   // The card names the file the backend wrote, so the wrong message would show here too.
   await app.waitFor("text:Saved Subject 2.eml");
 });
@@ -245,7 +246,7 @@ test("the menu alone saves the one message it was opened for", async () => {
   await app.waitFor("text:Save as .eml");
   await app.press("text:Save as .eml");
   await app.waitUntil(() => exported(log).length === 1);
-  expect(exported(log)[0].params).toEqual({ account: "fixture", id: "m1", suggestedName: "Subject m1" });
+  expect(exported(log)[0].params).toEqual({ account: "fixture", id: "m1", suggestedName: "Subject m1", incarnation: "1" });
 });
 
 test("the menu alone offers no export on a provider that cannot serve it", async () => {

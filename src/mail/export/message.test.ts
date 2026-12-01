@@ -7,7 +7,7 @@ import { exportErrorText, exportMessage, useExportDeps, type ExportDeps, type Ex
 
 const ALLOWED = { "imap:jane@example.org": "imap", "outlook:jane@example.org": "outlook" };
 
-const TARGET: ExportTarget = { accountId: "imap:jane@example.org", sourceId: "7:INBOX", suggestedName: "Note" };
+const TARGET: ExportTarget = { accountId: "imap:jane@example.org", sourceId: "7:INBOX", suggestedName: "Note", incarnation: "42" };
 
 const RESULT: ExportResult = {
   path: "/home/jane/Downloads/Note.eml",
@@ -62,7 +62,7 @@ test("a save names the captured account and its message, exactly once", async ()
   const h = harness(merged(ALLOWED));
   const outcome = await exportMessage(TARGET, { chooseFolder: false });
   expect(outcome).toEqual({ status: "saved", result: RESULT });
-  expect(h.calls).toEqual([{ account: "imap:jane@example.org", id: "7:INBOX", suggestedName: "Note" }]);
+  expect(h.calls).toEqual([{ account: "imap:jane@example.org", id: "7:INBOX", suggestedName: "Note", incarnation: "42" }]);
   expect(h.saved).toEqual([RESULT]);
   expect(h.refused).toEqual([]);
 });
@@ -75,12 +75,38 @@ test("the selected row's incarnation travels with the request", async () => {
   ]);
 });
 
+test("an IMAP target without an incarnation asks for nothing, not even a folder", async () => {
+  // Core refuses an IMAP export it cannot tie to the selected mailbox, so the
+  // app must not ask at all: the same message without its incarnation is inert.
+  const h = harness(merged(ALLOWED), { pick: "/home/jane/Exports" });
+  for (const chooseFolder of [false, true]) {
+    const outcome = await exportMessage(
+      { accountId: "imap:jane@example.org", sourceId: "7:INBOX", suggestedName: "Note" },
+      { chooseFolder },
+    );
+    expect(outcome).toMatchObject({ status: "refused", code: "mail_export_message_stale" });
+  }
+  // The Outlook account rides the same IMAP transport, so it needs one too.
+  const outlook = await exportMessage(
+    { accountId: "outlook:jane@example.org", sourceId: "9:INBOX" },
+    { chooseFolder: false },
+  );
+  expect(outlook).toMatchObject({ status: "refused", code: "mail_export_message_stale" });
+  expect(h.calls).toEqual([]);
+  expect(h.state.picks).toBe(0);
+  expect(h.refused).toEqual([
+    "That message is no longer on screen, so nothing was saved",
+    "That message is no longer on screen, so nothing was saved",
+    "That message is no longer on screen, so nothing was saved",
+  ]);
+});
+
 test("a chosen folder is the only destination the request names", async () => {
   const h = harness(merged(ALLOWED), { pick: "/home/jane/Exports" });
-  const outcome = await exportMessage({ accountId: "outlook:jane@example.org", sourceId: "9:INBOX" }, { chooseFolder: true });
+  const outcome = await exportMessage({ accountId: "outlook:jane@example.org", sourceId: "9:INBOX", incarnation: "9" }, { chooseFolder: true });
   expect(outcome.status).toBe("saved");
   expect(h.calls).toEqual([
-    { account: "outlook:jane@example.org", id: "9:INBOX", suggestedName: "", directory: "/home/jane/Exports" },
+    { account: "outlook:jane@example.org", id: "9:INBOX", suggestedName: "", incarnation: "9", directory: "/home/jane/Exports" },
   ]);
 });
 
@@ -153,7 +179,7 @@ test("one export per account runs at a time; another account may run beside it",
     message: "Already saving a message as .eml",
   });
   expect(h.refused).toEqual(["Already saving a message as .eml"]);
-  expect(await exportMessage({ accountId: "outlook:jane@example.org", sourceId: "9:INBOX" }, { chooseFolder: false })).toMatchObject({
+  expect(await exportMessage({ accountId: "outlook:jane@example.org", sourceId: "9:INBOX", incarnation: "9" }, { chooseFolder: false })).toMatchObject({
     status: "saved",
   });
   release(RESULT);
@@ -202,7 +228,7 @@ test("a sender's control characters are cleaned out of the filename hint", async
     { chooseFolder: false },
   );
   expect(outcome.status).toBe("saved");
-  expect(h.calls).toEqual([{ account: "imap:jane@example.org", id: "7:INBOX", suggestedName: "Quarterly report final" }]);
+  expect(h.calls).toEqual([{ account: "imap:jane@example.org", id: "7:INBOX", suggestedName: "Quarterly report final", incarnation: "42" }]);
 });
 
 test("the transport's own params refusal is said in words, not its raw text", async () => {

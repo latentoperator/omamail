@@ -23,13 +23,23 @@ const TWO: ExportResult = {
   bytes: 10,
   exportToken: "token-two",
 };
+/** A card whose pin the desktop has since dropped: the opener refuses it. */
+const EVICTED: ExportResult = {
+  path: "/home/jane/Downloads/Old.eml",
+  filename: "Old.eml",
+  directory: "/home/jane/Downloads",
+  bytes: 8,
+  exportToken: "token-evicted",
+};
 
 /** What Open folder asked the desktop for, in order. */
 const opened = signal<string[]>([]);
 useExportFolderNative({
   pickExportFolder: async () => null,
-  openExportFolder: async (path) => {
-    opened.set(opened().concat([path]));
+  openExportFolder: async (token) => {
+    // The native module's refusal for a token it did not pin or has evicted.
+    if (token === "token-evicted") throw new Error("export_refused");
+    opened.set(opened().concat([token]));
   },
 });
 
@@ -52,6 +62,7 @@ mount(() => {
             <View class="flex-row gap-2 p-4">
               <Act id="save-one" label="Save one" onPress={() => showSavedCard(ONE)} />
               <Act id="save-two" label="Save two" onPress={() => showSavedCard(TWO)} />
+              <Act id="save-evicted" label="Save evicted" onPress={() => showSavedCard(EVICTED)} />
             </View>
             <View class="flex-1" />
             <Text testID="opened" class="px-4 pb-1 text-xs text-foreground">

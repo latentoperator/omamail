@@ -51,6 +51,19 @@ test("dismiss and Open folder both close it, and the token asked for is the expo
   expect(app.shows(CARD)).toBe(false);
 });
 
+test("an evicted token says the folder cannot be opened and opens nothing", async () => {
+  const app = await open(APP, OPTIONS);
+  await app.press("id:save-evicted");
+  await app.waitFor(CARD);
+  await app.press("id:toast-eml-saved-action");
+  // The existing refusal sentence, not a code, and no launcher call: the
+  // desktop's stand-in records only the opens it accepted, so no token shows.
+  await app.waitFor("text:That folder could not be opened");
+  await app.clock!.runFor(500);
+  expect(app.texts().some((text) => text.includes("token-"))).toBe(false);
+  expect(app.shows(CARD)).toBe(false);
+});
+
 test("it stays eight seconds, and the pointer holds it", async () => {
   const app = await open(APP, OPTIONS);
   await app.press("id:save-one");

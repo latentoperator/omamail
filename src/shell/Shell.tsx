@@ -71,13 +71,16 @@ export function Shell(props: ShellProps) {
   // Ctrl+Shift+S saves one message: the reader's open member while the reader
   // is the view, else the list's cursor row. Registered once here, by the key
   // context, so a reader left mounted behind the list (the split view) cannot
-  // answer the key with the message the person has gone back from.
+  // answer the key with the message the person has gone back from. The list
+  // route names the cursor only, never the retained reader's selection: that
+  // selection can outlive its account, and the list must find a row of its own
+  // before it saves anything.
   registerCommand("saveAsEml", () => {
     if (keyContext() === "reader") {
       saveOpenMessage(false);
       return;
     }
-    const id = untracked(() => app.cursorId() || app.selectedId());
+    const id = untracked(() => app.cursorId());
     if (id !== "") listStore.saveAsEml(id, false);
   });
 

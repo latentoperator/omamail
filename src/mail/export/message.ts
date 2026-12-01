@@ -121,15 +121,17 @@ const inFlight = new Set<string>();
  * The account is captured before the folder dialog opens and every request
  * names it, so a switch while the dialog is open can only refuse — never send
  * another account's message. Nothing is saved when the dialog is cancelled,
- * when the account is gone, when it no longer holds this message, or when it
- * cannot export (a provider without `emlExport`, a desktop this cannot write
- * on). A second trigger for the same account reports that it is already
- * saving rather than starting a second file.
+ * when the account is gone, when it no longer holds this message, when an IMAP
+ * target carries no mailbox incarnation, or when it cannot export (a provider
+ * without `emlExport`, a desktop this cannot write on). A second trigger for
+ * the same account reports that it is already saving rather than starting a
+ * second file.
  */
 export async function exportMessage(target: ExportTarget, options: ExportOptions): Promise<ExportOutcome> {
   const where = deps ?? PRODUCTION;
   const accountId = String(target?.accountId ?? "");
   const sourceId = String(target?.sourceId ?? "");
+  const incarnation = String(target?.incarnation ?? "").trim();
   // A missing owner is a missing mailbox, not a bad message.
   if (accountId === "") return refuse(where, "mail_account_unknown");
   if (sourceId === "") return refuse(where, "mail_export_message_invalid");
@@ -137,6 +139,12 @@ export async function exportMessage(target: ExportTarget, options: ExportOptions
   const owner = where.accounts.find(accountId);
   if (!owner) return refuse(where, "mail_account_unknown");
   if (!capabilitiesOf(owner.provider).emlExport) return refuse(where, "mail_export_unsupported");
+  // IMAP proves the fetched UID still names the message the person selected by
+  // comparing the mailbox incarnation the row or read observed. Without one
+  // there is nothing to compare, so nothing is asked — not even the folder.
+  if (capabilitiesOf(owner.provider).emlIncarnation && incarnation === "") {
+    return refuse(where, "mail_export_message_stale");
+  }
   if (inFlight.has(accountId)) return refuse(where, "mail_export_in_flight");
   inFlight.add(accountId);
   try {
@@ -159,7 +167,6 @@ export async function exportMessage(target: ExportTarget, options: ExportOptions
       if (!capabilitiesOf(still.provider).emlExport) return refuse(where, "mail_export_unsupported");
     }
     try {
-      const incarnation = String(target?.incarnation ?? "");
       const result = await where.exportEml({
         account: accountId,
         id: sourceId,

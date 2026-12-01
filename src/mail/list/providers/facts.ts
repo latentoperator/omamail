@@ -20,6 +20,10 @@ export interface ListCapabilities {
    * A ceiling only: only Linux writes exports, and the platform gate belongs to
    * the caller (core refuses `mail_export_platform_unsupported`). */
   emlExport: boolean;
+  /** That export proves the fetched UID is the selected message by comparing
+   * the mailbox incarnation (IMAP UIDVALIDITY) the row or read observed. Core
+   * refuses an IMAP export without one, so the app sends no request. */
+  emlIncarnation: boolean;
 }
 
 interface Facts {
@@ -30,7 +34,7 @@ interface Facts {
 
 const cap = (c: Partial<ListCapabilities>): ListCapabilities => ({
   archive: false, star: false, spam: false, move: false, labels: false,
-  conversations: false, batch: false, web: false, webBox: false, search: false, emlExport: false, ...c,
+  conversations: false, batch: false, web: false, webBox: false, search: false, emlExport: false, emlIncarnation: false, ...c,
 });
 
 const IMAP_QUERIES = {
@@ -63,12 +67,12 @@ const FACTS: Record<string, Facts> = {
   },
   imap: {
     name: "IMAP",
-    capabilities: cap({ archive: true, star: true, move: true, batch: true, search: true, emlExport: true }),
+    capabilities: cap({ archive: true, star: true, move: true, batch: true, search: true, emlExport: true, emlIncarnation: true }),
     queries: IMAP_QUERIES,
   },
   outlook: {
     name: "Outlook",
-    capabilities: cap({ archive: true, star: true, move: true, batch: true, search: true, emlExport: true }),
+    capabilities: cap({ archive: true, star: true, move: true, batch: true, search: true, emlExport: true, emlIncarnation: true }),
     queries: IMAP_QUERIES,
   },
   jmap: {

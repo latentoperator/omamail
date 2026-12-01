@@ -12,7 +12,7 @@ import { listStore } from "../store";
 import { RowMenu } from "../RowMenu";
 
 const ROWS: Summary[] = ["m1", "m2"].map((id) =>
-  hydrateSummary({ id, subject: "Subject " + id, labelIds: ["INBOX"] }, new Date()));
+  hydrateSummary({ id, subject: "Subject " + id, labelIds: ["INBOX"], incarnation: "1" }, new Date()));
 
 mount(() => {
   const target = signal("m1");

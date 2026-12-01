@@ -21,6 +21,7 @@ function row(subject: string) {
   return {
     id: "1:INBOX", subject, snippet: subject, dateMs: NOW - 60000,
     from: { name: "Sender", email: "sender@example.com" }, unread: false, labelIds: ["INBOX"],
+    incarnation: "1",
   };
 }
 
@@ -59,7 +60,7 @@ function backend() {
             return {
               result: {
                 nativeContent: { body: { text: "Body", source: "text", bodyDirection: "ltr" }, attachments: [] },
-                nativeSummary: { subject },
+                nativeSummary: { subject, incarnation: "1" },
                 nativeRender: null,
                 hasHtml: false,
               },
@@ -112,7 +113,7 @@ test("a registry refresh that drops the open message's account leaves Save as .e
   // The observer works: while Jane is set up, the button asks for her message.
   await app.press("id:reader-save-eml");
   await app.waitUntil(() => exported(fake.log).length === 1);
-  expect(exported(fake.log)[0].params).toEqual({ account: JANE.id, id: "1:INBOX", suggestedName: "Jane subject" });
+  expect(exported(fake.log)[0].params).toEqual({ account: JANE.id, id: "1:INBOX", suggestedName: "Jane subject", incarnation: "1" });
 
   // A registry refresh removes Jane; Sam (IMAP, the same `1:INBOX`) is current.
   const reads = fake.reads();
@@ -134,6 +135,98 @@ test("a registry refresh that drops the open message's account leaves Save as .e
   // the one save before the refresh: Jane's message, never the survivor's
   // `1:INBOX` under Jane's subject.
   expect(exported(fake.log).map((c) => c.params)).toEqual([
-    { account: JANE.id, id: "1:INBOX", suggestedName: "Jane subject" },
+    { account: JANE.id, id: "1:INBOX", suggestedName: "Jane subject", incarnation: "1" },
   ]);
+});
+
+test("a refresh that redelivers the open id under a new incarnation leaves the reader on the one it read", async () => {
+  // The reader read this message under incarnation 1. A later list refresh
+  // reports the same folder and UID under incarnation 2, as a recreated
+  // mailbox does: the reader still shows the bytes read before the reset, so
+  // its request must name 1 (core refuses it as stale) and never adopt 2 from
+  // the row the list now holds. The list's own shortcut, which acts on the row
+  // on screen, names the refreshed row instead.
+  const state = { incarnation: "1", servedFresh: 0 };
+  const log: Call[] = [];
+  const messages = () => [{
+    id: "1:INBOX", subject: "Jane subject", snippet: "Jane subject", dateMs: NOW - 60000,
+    from: { name: "Sender", email: "sender@example.com" }, unread: false, labelIds: ["INBOX"],
+    incarnation: state.incarnation,
+  }];
+  const modules = {
+    "omamail-native": {
+      "Backend.request": (method: string, params: any) => {
+        log.push({ method, params });
+        switch (method) {
+          case "accounts.read":
+            return { result: { revision: "r1", registry: { version: 1, activeId: JANE.id, accounts: [JANE] } } };
+          case "imap.list":
+            return { result: { page: { ids: ["1:INBOX"], nextPageToken: "", estimate: 1 } } };
+          case "imap.messages": {
+            if (state.incarnation === "2") state.servedFresh++;
+            return { result: { messages: params.ids.includes("1:INBOX") ? messages() : [] } };
+          }
+          case "message.summaries":
+            return { result: { summaries: params.messages } };
+          case "reader.open":
+            return {
+              result: {
+                nativeContent: { body: { text: "Body", source: "text", bodyDirection: "ltr" }, attachments: [] },
+                // The read that produced what is on screen: incarnation 1.
+                nativeSummary: { subject: "Jane subject", incarnation: "1" },
+                nativeRender: null,
+                hasHtml: false,
+              },
+            };
+          case "mail.exportEml": {
+            const filename = String(params?.suggestedName ?? "message") + ".eml";
+            const directory = String(params?.directory ?? "/home/jane/Downloads/");
+            return { result: { path: directory + filename, filename, directory, bytes: 12 } };
+          }
+          default:
+            return { result: null };
+        }
+      },
+      "Backend.nextEvent": () => null,
+      "Backend.shutdown": () => undefined,
+      "Backend.os": () => "linux",
+      "Backend.readConfig": (name: string) => (name === "analytics.json" ? "false" : null),
+      "Backend.writeConfig": () => undefined,
+      "pickExportFolder": () => null,
+      "openExportFolder": () => undefined,
+    },
+  };
+  const app = await open("../../../App.tsx", {
+    modules, width: 1280, height: 820, platform: "linux",
+    storage: { "omamail.settings": JSON.stringify({ unifiedMailboxes: false }) },
+  });
+  await app.waitFor("text:Jane subject");
+  await app.press("id:message-row-0");
+  await app.waitFor("id:reader-actions");
+
+  // The mailbox is recreated: the same id now carries incarnation 2.
+  state.incarnation = "2";
+  await app.keyboard.press("f5");
+  await app.waitUntil(() => state.servedFresh > 0);
+  // The reader still shows the message it read, so only its bound incarnation
+  // can tell the two mailboxes apart.
+  expect(app.shows("text:Jane subject")).toBe(true);
+
+  await app.press("id:reader-save-eml");
+  await app.waitUntil(() => exported(log).length === 1);
+  await app.keyboard.press("ctrl+shift+s");
+  await app.waitUntil(() => exported(log).length === 2);
+  expect(exported(log).map((c) => c.params)).toEqual([
+    { account: JANE.id, id: "1:INBOX", suggestedName: "Jane subject", incarnation: "1" },
+    { account: JANE.id, id: "1:INBOX", suggestedName: "Jane subject", incarnation: "1" },
+  ]);
+
+  // Back in the list, the cursor's row is the refreshed one: the list route
+  // names the row the person can see, not the reader's older observation.
+  await app.keyboard.press("u");
+  await app.keyboard.press("ctrl+shift+s");
+  await app.waitUntil(() => exported(log).length === 3);
+  expect(exported(log)[2].params).toEqual({
+    account: JANE.id, id: "1:INBOX", suggestedName: "Jane subject", incarnation: "2",
+  });
 });

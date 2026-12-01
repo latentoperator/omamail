@@ -652,27 +652,39 @@ export async function openInBrowser(id: string) {
 
 /**
  * "Save as .eml" / Ctrl+Shift+S: exactly the one message `id`, in the account
- * that owns it, never the ticked rows the other actions reach. The platform
- * is checked here so a desktop that cannot write files says so without a
- * request; E5 refuses a provider without exact bytes before it asks the
- * backend either. The subject only hints the file name (Rust reduces it).
+ * that owns it, never the ticked rows the other actions reach. Only a row the
+ * list is showing now can be saved: a single-account window's ids are
+ * unqualified, so an id with no row here — a retained cursor from an account a
+ * registry refresh removed, a menu left open, a stale list — must ask for
+ * nothing rather than resolve against whichever account is current. The
+ * platform is checked here so a desktop that cannot write files says so
+ * without a request; E5 refuses a provider without exact bytes before it asks
+ * the backend either. The subject only hints the file name (Rust reduces it).
  */
 export function saveAsEml(id: string, chooseFolder: boolean): boolean {
   const rowId = String(id ?? "");
   if (rowId === "") return false;
-  // The account is read before anything can wait, as E5's own contract asks.
-  const owner = untracked(() => ownerOf(rowId));
+  const row = untracked(() => M.summariesById(messagesSignal(), [rowId])[0] ?? null);
+  if (!row) return false;
+  // The row's own owner and source id, read before anything can wait. In a
+  // merged list the row carries its account; a single-account row's id is that
+  // account's own.
+  const owner = untracked(() => {
+    const accountId = String(row.accountId ?? "");
+    return accountId !== ""
+      ? { accountId, sourceId: String(row.sourceId ?? row.id) }
+      : { accountId: app.accountId(), sourceId: String(row.id ?? "") };
+  });
   if (owner.accountId === "" || owner.sourceId === "") return false;
   if (!untracked(exportPlatformWritable)) return refuseExportPlatform();
-  const row = untracked(() => M.summariesById(messagesSignal(), [rowId])[0] ?? null);
   void exportMessage(
     {
       accountId: owner.accountId,
       sourceId: owner.sourceId,
-      suggestedName: String(row?.subject ?? ""),
+      suggestedName: String(row.subject ?? ""),
       // The row's own mailbox observation: export refuses if the mailbox has
       // since been recreated, rather than saving whatever UID now names.
-      ...(row?.incarnation ? { incarnation: row.incarnation } : {}),
+      ...(row.incarnation ? { incarnation: row.incarnation } : {}),
     },
     { chooseFolder },
   );
