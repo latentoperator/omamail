@@ -66,13 +66,17 @@ function confirmLink(target: string): Promise<boolean> {
 
 /**
  * Saves the open conversation member as `.eml` — the member the reader shows,
- * not the representative row the list collapsed it into. A desktop that cannot
- * write files is refused here, before any request; the mailbox's own refusal
- * (no exact bytes) is E5's, and it also asks nothing of the backend.
+ * not the representative row the list collapsed it into. The account is the
+ * one bound when the message opened (`reader.exportTarget`): once that account
+ * leaves the registry or the window shows another one the target is null and
+ * this asks nothing at all, rather than resolving an unqualified id against
+ * whichever account happens to be current. A desktop that cannot write files
+ * is refused here, before any request; the mailbox's own refusal (no exact
+ * bytes) is E5's, and it also asks nothing of the backend.
  */
-function saveOpenMessage(chooseFolder: boolean): void {
-  const at = reader.owner();
-  if (at.accountId === "" || at.sourceId === "") return;
+export function saveOpenMessage(chooseFolder: boolean): void {
+  const at = reader.exportTarget();
+  if (!at) return;
   if (!exportPlatformWritable()) {
     refuseExportPlatform();
     return;
@@ -494,9 +498,9 @@ function Message() {
   registerCommand("reply", answer("reply"));
   registerCommand("replyAll", answer("replyAll"));
   registerCommand("forward", answer("forward"));
-  // The reader answers for the member it shows, so the list's cursor row never
-  // stands in for it (src/features/list/index.tsx stands down while open).
-  registerCommand("saveAsEml", () => saveOpenMessage(false));
+  // Ctrl+Shift+S is not registered here: the shell registers it once and routes
+  // it by the key context (list cursor or this message), so a mounted reader
+  // cannot answer for a list the person has gone back to (Shell.tsx).
   registerCommand("scrollDown", () => scrollBy(1));
   registerCommand("scrollUp", () => scrollBy(-1));
 

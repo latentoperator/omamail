@@ -75,13 +75,9 @@ export function MessageList() {
     const id = untracked(() => app.cursorId() || app.selectedId());
     if (id !== "") void listStore.openInBrowser(id);
   });
-  // One message: the cursor's row, or the open one. With the reader open its
-  // own registration answers for the member it shows, so this one stands down.
-  registerCommand("saveAsEml", () => {
-    if (untracked(() => app.readerOpen())) return;
-    const id = untracked(() => app.cursorId() || app.selectedId());
-    if (id !== "") listStore.saveAsEml(id, false);
-  });
+  // Ctrl+Shift+S is registered once, in the shell: it saves the cursor's row
+  // here and the open message in the reader (Shell.tsx), so neither pane's
+  // mount order decides which message the key means.
   registerCommand("markAllRead", () => listStore.markAllRead());
   registerCommand("openWebInbox", () => void listStore.openWebInbox());
   registerCommand("moveToLabel", () => listStore.openMove());

@@ -15,8 +15,9 @@ import { AssistantDock } from "../features/assistant";
 import { CalendarService, CalendarView } from "../features/calendar";
 import { ComposeSurface, openCompose } from "../features/compose";
 import { MessageList } from "../features/list";
+import { listStore } from "../features/list/store";
 import { MailboxSidebar, MailboxTabs, mailboxStore } from "../features/mailbox";
-import { Reader } from "../features/reader";
+import { Reader, saveOpenMessage } from "../features/reader";
 import { SettingsPage, settings } from "../features/settings";
 import { keyReport, registerCommand } from "../keys/commands";
 import { keyContext, mouseBack, useKeyRouter } from "../keys/router";
@@ -66,6 +67,18 @@ export function Shell(props: ShellProps) {
   registerCommand("toggleSidebar", () => {
     animateNextLayout();
     app.toggleSidebar();
+  });
+  // Ctrl+Shift+S saves one message: the reader's open member while the reader
+  // is the view, else the list's cursor row. Registered once here, by the key
+  // context, so a reader left mounted behind the list (the split view) cannot
+  // answer the key with the message the person has gone back from.
+  registerCommand("saveAsEml", () => {
+    if (keyContext() === "reader") {
+      saveOpenMessage(false);
+      return;
+    }
+    const id = untracked(() => app.cursorId() || app.selectedId());
+    if (id !== "") listStore.saveAsEml(id, false);
   });
 
   // A phone keeps its one column on its side too (compact height: UIKit's
