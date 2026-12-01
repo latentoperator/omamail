@@ -1,7 +1,7 @@
 //! Mailbox discovery, UID search and MIME reads. No protocol is interpreted by QML.
 use super::*;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 mod search;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Node {
@@ -187,6 +187,54 @@ pub(super) async fn invalidate() {
     BOXES.get_or_init(Default::default).lock().await.clear();
 }
 static BOXES: OnceLock<tokio::sync::Mutex<Vec<Cached>>> = OnceLock::new();
+
+/// The mailbox incarnation this process last observed for one account folder.
+/// A UID only names a message inside one incarnation: after a mailbox is
+/// recreated, its UIDVALIDITY changes and the same numeric UID can name
+/// different bytes. The export service compares `EXAMINE` against this record
+/// so a stale selection is refused instead of saved. Records are only written
+/// from a reply this process actually read, and only for a selected folder.
+static VALIDITY: OnceLock<std::sync::Mutex<HashMap<String, u32>>> = OnceLock::new();
+
+fn validity_key(p: &Value, folder: &str) -> String {
+    format!("{}\n{folder}", p["accountId"].as_str().unwrap_or(""))
+}
+
+fn validity_records() -> &'static std::sync::Mutex<HashMap<String, u32>> {
+    VALIDITY.get_or_init(Default::default)
+}
+
+/// Remember the selected folder's UIDVALIDITY from a `SELECT` or `EXAMINE`
+/// reply. A reply that does not carry one changes nothing: the previous record
+/// stands, and export refuses when there is no record at all.
+pub(super) fn remember_validity(p: &Value, folder: &str, data: &[u8]) {
+    let Ok(current) = uid_validity(data) else {
+        return;
+    };
+    let mut records = validity_records()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if records.len() >= 4096 {
+        records.clear();
+    }
+    records.insert(validity_key(p, folder), current);
+}
+
+/// The UIDVALIDITY this process last observed for the account's folder.
+pub(super) fn recorded_validity(p: &Value, folder: &str) -> Option<u32> {
+    validity_records()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&validity_key(p, folder))
+        .copied()
+}
+
+/// The mailbox UIDVALIDITY a selection reply reported. This is the one parser
+/// the read, search and export paths share.
+pub(super) fn uid_validity(data: &[u8]) -> Result<u32> {
+    search::validity_of(data)
+}
+
 fn cache_key(p: &Value) -> String {
     json!([p["settings"], p["credential"], p["oauth"]]).to_string()
 }
@@ -509,7 +557,8 @@ async fn list(w: &mut Wire, p: &Value, boxes: &Mailboxes) -> Result<Value> {
         .min(10_000_000);
     let (folder, criteria) = query(p["query"].as_str().unwrap_or(""))?;
     let folder = resolve(boxes, &folder)?;
-    command(w, &format!("SELECT {}", quote(&folder)?)).await?;
+    let selected = command(w, &format!("SELECT {}", quote(&folder)?)).await?;
+    remember_validity(p, &folder, &selected);
     let mut found = Vec::new();
     let mut ceiling = None;
     if let Some(token) = p["continuation"].as_str() {
@@ -770,7 +819,8 @@ async fn messages(p: &Value) -> Result<Value> {
     let futures = groups.into_iter().map(|(folder, uids)| async move {
         let (mut w, key) = acquire(p).await?;
         let boxes = mailboxes(&mut w, p).await?;
-        command(&mut w, &format!("SELECT {}", quote(&folder)?)).await?;
+        let selected = command(&mut w, &format!("SELECT {}", quote(&folder)?)).await?;
+        remember_validity(p, &folder, &selected);
         let set = uids
             .iter()
             .map(u32::to_string)

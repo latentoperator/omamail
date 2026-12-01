@@ -1,20 +1,11 @@
 //! Exact raw-message retrieval for export. The octets the server sends are
 //! returned unchanged: nothing here parses the message or re-serializes it.
 //!
-//! Internal to the provider layer and deliberately absent from the advertised
-//! public method inventory (`src/backend/methods.rs`), like the internal
-//! `jmap.action*` planners. `mail.exportEml` consumes it.
+//! Internal to the export service: `mail.exportEml` calls [`fetch_for_export`]
+//! directly. Raw retrieval is not a JSON-RPC method, is absent from the
+//! advertised inventory (`src/backend/methods.rs`), and the public dispatch
+//! refuses every spelling of it before a credential is read or a socket opens.
 use super::*;
-
-/// Validate the export parameters before any socket is opened.
-pub(super) fn validate(method: &str, p: &Value) -> Result<()> {
-    if method != "imap.rawMessage" {
-        return Ok(());
-    }
-    quote(p["folder"].as_str().ok_or("invalid_params")?)?;
-    requested_uid(p)?;
-    Ok(())
-}
 
 fn requested_uid(p: &Value) -> Result<u32> {
     p["uid"]
@@ -24,32 +15,66 @@ fn requested_uid(p: &Value) -> Result<u32> {
         .ok_or("mail_export_message_invalid")
 }
 
-pub(super) async fn call(p: &Value) -> Result<Value> {
-    let folder = p["folder"].as_str().ok_or("invalid_params")?;
-    let bytes = raw_message(p, requested_uid(p)?, folder).await?;
-    Ok(json!({"bytes": bytes.len(), "data": STANDARD.encode(&bytes)}))
+/// Fetch the exact octets of one account-qualified message for
+/// `mail.exportEml`. This is the only entry point that resolves an account and
+/// reads a credential; only the export service in this crate calls it.
+pub(crate) async fn fetch_for_export(
+    account: &str,
+    uid: u64,
+    folder: &str,
+    request_token: &str,
+) -> Result<Vec<u8>> {
+    let params = json!({
+        "accountId": account,
+        "folder": folder,
+        "uid": uid,
+        "requestToken": request_token,
+        "readOnly": true,
+    });
+    // Reject malformed parameters before any account lookup or socket.
+    requested_uid(&params)?;
+    quote(folder)?;
+    let resolved = resolve_account(&params, "mail.exportEml").await?;
+    credentials(&resolved)?;
+    fetch_resolved(&resolved, uid as u32, folder).await
 }
 
-/// Fetch one UID's complete message and return the server's literal octets.
-/// `BODY.PEEK[]` keeps `\Seen` unchanged, and `EXAMINE` selects the mailbox
-/// read-only, so nothing here changes flags, message location, or mailbox
-/// state such as `\Recent`.
-pub(super) async fn raw_message(p: &Value, uid: u32, folder: &str) -> Result<Vec<u8>> {
-    let (mut w, key) = acquire(p).await?;
-    let result = fetch_literal(&mut w, uid, folder).await;
-    // A framing refusal can leave unread literal bytes on the socket. Only
-    // a successful fetch is known to be synchronized and safe to reuse.
-    if result.is_ok() {
-        release(w, key).await;
-    }
+/// Fetch with a parameter object that already names the resolved settings and
+/// credential. Shared by the export entry point and this module's own tests;
+/// no dispatch string reaches it.
+async fn fetch_resolved(p: &Value, uid: u32, folder: &str) -> Result<Vec<u8>> {
+    let result = cancel::run(p, fetch_on_connection(p, uid, folder)).await;
+    // The transport's size refusal is the export's own product limit.
     match result {
         Err("mail_response_too_large") => Err("mail_export_too_large"),
         other => other,
     }
 }
 
-async fn fetch_literal(w: &mut Wire, uid: u32, folder: &str) -> Result<Vec<u8>> {
-    command(w, &format!("EXAMINE {}", quote(folder)?)).await?;
+async fn fetch_on_connection(p: &Value, uid: u32, folder: &str) -> Result<Vec<u8>> {
+    let (mut w, key) = acquire(p).await?;
+    let result = fetch_literal(&mut w, p, uid, folder).await;
+    // A framing refusal can leave unread literal bytes on the socket. Only
+    // a successful fetch is known to be synchronized and safe to reuse.
+    if result.is_ok() {
+        release(w, key).await;
+    }
+    result
+}
+
+/// Examine the folder read-only, verify the mailbox incarnation the app
+/// recorded for it, then fetch the whole message. `BODY.PEEK[]` keeps `\Seen`
+/// unchanged, so nothing here changes flags, message location, or mailbox
+/// state such as `\Recent`.
+async fn fetch_literal(w: &mut Wire, p: &Value, uid: u32, folder: &str) -> Result<Vec<u8>> {
+    let selected = command(w, &format!("EXAMINE {}", quote(folder)?)).await?;
+    // The app recorded this folder's UIDVALIDITY when it read the folder. A
+    // recreated mailbox changes it, so the same numeric UID can name different
+    // bytes; refuse before the fetch when the record is missing or different.
+    let current = read::uid_validity(&selected)?;
+    if read::recorded_validity(p, folder) != Some(current) {
+        return Err("mail_export_message_stale");
+    }
     // Bound the message literal by the export's 25 MiB product limit, so an
     // over-limit message is refused when its length is announced rather than
     // after the whole literal has been read into memory.
@@ -269,6 +294,7 @@ mod tests {
 mod peer_tests {
     use super::*;
     use crate::providers::imap::call as dispatch;
+    use crate::providers::imap::read;
     use crate::providers::imap::tests::server;
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -311,6 +337,21 @@ mod peer_tests {
         response
     }
 
+    /// The app records a folder's incarnation when it reads the folder. The
+    /// tests stand in for that read with the same record the list path writes.
+    fn remember(validity: u32) {
+        read::remember_validity(
+            &json!({}),
+            "INBOX",
+            format!("* OK [UIDVALIDITY {validity}] valid\r\nO1 OK selected\r\n").as_bytes(),
+        );
+    }
+
+    /// A read-only selection reply carrying the mailbox incarnation.
+    fn selected(validity: u32) -> Vec<u8> {
+        format!("* OK [UIDVALIDITY {validity}] valid\r\nO1 OK [READ-ONLY] selected\r\n").into_bytes()
+    }
+
     /// The saved bytes are the server's literal, whatever they contain, and
     /// the mailbox sees only a read-only EXAMINE plus a BODY.PEEK fetch: no
     /// SELECT (which can carry write intent), no STORE, nothing that sets
@@ -324,7 +365,7 @@ mod peer_tests {
             let mut w: Wire = BufReader::new(Box::new(socket));
             handshake(&mut w).await;
             let mut commands = vec![String::from_utf8(line(&mut w).await.unwrap()).unwrap()];
-            write(&mut w, b"O1 OK selected\r\n").await.unwrap();
+            write(&mut w, &selected(1)).await.unwrap();
             commands.push(String::from_utf8(line(&mut w).await.unwrap()).unwrap());
             // A body that is binary, contains NUL, and carries a line that
             // looks like a tagged completion and another FETCH record.
@@ -342,13 +383,12 @@ mod peer_tests {
             (commands, bytes.to_vec())
         });
 
+        remember(1);
         let p = params(port);
-        let result = tokio::time::timeout(Duration::from_secs(5), dispatch("imap.rawMessage", &p))
+        let bytes = tokio::time::timeout(Duration::from_secs(5), fetch_resolved(&p, 7, "INBOX"))
             .await
             .expect("the fetch did not finish")
             .unwrap();
-        let bytes = STANDARD.decode(result["data"].as_str().unwrap()).unwrap();
-        assert_eq!(bytes.len(), result["bytes"].as_u64().unwrap() as usize);
         let (commands, sent) = peer.await.unwrap();
         assert_eq!(bytes, sent);
         assert_eq!(
@@ -366,6 +406,77 @@ mod peer_tests {
         }
     }
 
+    /// A recreated mailbox changes UIDVALIDITY, so the same numeric UID can
+    /// name different bytes. The fetch is refused from the selection reply,
+    /// before `UID FETCH`: the peer receives nothing more and the connection is
+    /// dropped unsynchronized.
+    #[tokio::test]
+    async fn a_changed_mailbox_incarnation_is_refused_before_the_fetch() {
+        let (listener, port) = server().await;
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut w: Wire = BufReader::new(Box::new(socket));
+            handshake(&mut w).await;
+            assert_eq!(line(&mut w).await.unwrap(), b"O1 EXAMINE \"INBOX\"\r\n");
+            write(&mut w, &selected(2)).await.unwrap();
+            let mut buf = [0u8; 64];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), w.read(&mut buf))
+                    .await
+                    .expect("the client kept waiting instead of dropping the connection")
+                    .unwrap(),
+                0,
+                "a stale selection still sent a command"
+            );
+        });
+
+        // The app recorded incarnation 1 when it read the folder.
+        remember(1);
+        let p = params(port);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), fetch_resolved(&p, 7, "INBOX"))
+                .await
+                .expect("the stale selection did not finish")
+                .unwrap_err(),
+            "mail_export_message_stale"
+        );
+        peer.await.unwrap();
+    }
+
+    /// No record at all is equally unverifiable: export refuses rather than
+    /// trusting whatever incarnation the fetch connection happens to see.
+    #[tokio::test]
+    async fn an_unrecorded_mailbox_incarnation_is_refused_before_the_fetch() {
+        let (listener, port) = server().await;
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut w: Wire = BufReader::new(Box::new(socket));
+            handshake(&mut w).await;
+            assert_eq!(line(&mut w).await.unwrap(), b"O1 EXAMINE \"INBOX\"\r\n");
+            write(&mut w, &selected(1)).await.unwrap();
+            let mut buf = [0u8; 64];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), w.read(&mut buf))
+                    .await
+                    .expect("the client kept waiting instead of dropping the connection")
+                    .unwrap(),
+                0,
+                "an unverifiable selection still sent a command"
+            );
+        });
+
+        // No `remember`: this folder was never read in this process.
+        let p = params(port);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), fetch_resolved(&p, 7, "INBOX"))
+                .await
+                .expect("the unverifiable selection did not finish")
+                .unwrap_err(),
+            "mail_export_message_stale"
+        );
+        peer.await.unwrap();
+    }
+
     /// An announced literal over the product limit is refused from its length
     /// line, before any payload octet is read: the peer sends none, and the
     /// connection is dropped rather than returned to the pool.
@@ -377,7 +488,7 @@ mod peer_tests {
             let mut w: Wire = BufReader::new(Box::new(socket));
             handshake(&mut w).await;
             assert_eq!(line(&mut w).await.unwrap(), b"O1 EXAMINE \"INBOX\"\r\n");
-            write(&mut w, b"O1 OK selected\r\n").await.unwrap();
+            write(&mut w, &selected(1)).await.unwrap();
             assert_eq!(
                 line(&mut w).await.unwrap(),
                 b"O1 UID FETCH 7 (UID BODY.PEEK[])\r\n"
@@ -401,8 +512,9 @@ mod peer_tests {
             );
         });
 
+        remember(1);
         let p = params(port);
-        let error = tokio::time::timeout(Duration::from_secs(5), dispatch("imap.rawMessage", &p))
+        let error = tokio::time::timeout(Duration::from_secs(5), fetch_resolved(&p, 7, "INBOX"))
             .await
             .expect("the client waited for payload it should never read")
             .unwrap_err();
@@ -422,7 +534,7 @@ mod peer_tests {
             let mut w: Wire = BufReader::new(Box::new(socket));
             handshake(&mut w).await;
             assert_eq!(line(&mut w).await.unwrap(), b"O1 EXAMINE \"INBOX\"\r\n");
-            write(&mut w, b"O1 OK selected\r\n").await.unwrap();
+            write(&mut w, &selected(1)).await.unwrap();
             line(&mut w).await.unwrap();
             write(
                 &mut w,
@@ -443,27 +555,25 @@ mod peer_tests {
             let mut w: Wire = BufReader::new(Box::new(socket));
             handshake(&mut w).await;
             assert_eq!(line(&mut w).await.unwrap(), b"O1 EXAMINE \"INBOX\"\r\n");
-            write(&mut w, b"O1 OK selected\r\n").await.unwrap();
+            write(&mut w, &selected(1)).await.unwrap();
             line(&mut w).await.unwrap();
             write(&mut w, &framed(7, b"second")).await.unwrap();
         });
 
+        remember(1);
         let p = params(port);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), dispatch("imap.rawMessage", &p))
+            tokio::time::timeout(Duration::from_secs(5), fetch_resolved(&p, 7, "INBOX"))
                 .await
                 .expect("the first fetch did not finish")
                 .unwrap_err(),
             "mail_export_incomplete"
         );
-        let second = tokio::time::timeout(Duration::from_secs(5), dispatch("imap.rawMessage", &p))
+        let second = tokio::time::timeout(Duration::from_secs(5), fetch_resolved(&p, 7, "INBOX"))
             .await
             .expect("the second fetch did not finish")
             .unwrap();
-        assert_eq!(
-            STANDARD.decode(second["data"].as_str().unwrap()).unwrap(),
-            b"second".to_vec()
-        );
+        assert_eq!(second, b"second".to_vec());
         tokio::time::timeout(Duration::from_secs(5), peer)
             .await
             .expect("the client reused the refused connection")
@@ -482,7 +592,7 @@ mod peer_tests {
             let mut w: Wire = BufReader::new(Box::new(socket));
             handshake(&mut w).await;
             assert_eq!(line(&mut w).await.unwrap(), b"O1 EXAMINE \"INBOX\"\r\n");
-            write(&mut w, b"O1 OK selected\r\n").await.unwrap();
+            write(&mut w, &selected(1)).await.unwrap();
             assert_eq!(
                 line(&mut w).await.unwrap(),
                 b"O1 UID FETCH 7 (UID BODY.PEEK[])\r\n"
@@ -498,9 +608,11 @@ mod peer_tests {
             );
         });
 
+        remember(1);
         let mut p = params(port);
         p["requestToken"] = json!("export-1");
-        let fetch = tokio::spawn(async move { dispatch("imap.rawMessage", &p).await });
+        let p2 = p.clone();
+        let fetch = tokio::spawn(async move { fetch_resolved(&p2, 7, "INBOX").await });
         started.notified().await;
         dispatch("imap.cancel", &json!({"requestToken": "export-1"}))
             .await

@@ -4,6 +4,7 @@ mod export;
 pub(crate) mod idle;
 mod mutation;
 mod read;
+pub(crate) use export::fetch_for_export;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use read::message_id;
 use serde_json::{Value, json};
@@ -544,9 +545,14 @@ pub(crate) async fn execute_planned_action(
 }
 
 pub async fn call(method: &str, p: &Value) -> Result<Value> {
+    // Raw-message retrieval belongs to `mail.exportEml` alone. It is not a
+    // JSON-RPC method and is absent from the method inventory, so every
+    // spelling is refused here, before a credential is read or a socket opens.
+    if method.eq_ignore_ascii_case("imap.rawMessage") {
+        return Err("unknown_method");
+    }
     read::validate(method, p)?;
     mutation::validate(method, p)?;
-    export::validate(method, p)?;
     if method == "imap.cancel" {
         return cancel::cancel(p).await;
     }
@@ -558,7 +564,6 @@ pub async fn call(method: &str, p: &Value) -> Result<Value> {
             | "imap.messages"
             | "imap.count"
             | "imap.attachment"
-            | "imap.rawMessage"
             | "imap.check"
     ) {
         return cancel::run(p, call_inner(method, p)).await;
@@ -656,9 +661,6 @@ fn unsafe_fetch(command: &str) -> bool {
 }
 async fn execute(method: &str, p: &Value, sent: &std::sync::atomic::AtomicBool) -> Result<Value> {
     credentials(p)?;
-    if method == "imap.rawMessage" {
-        return export::call(p).await;
-    }
     if matches!(
         method,
         "imap.folders"

@@ -24,8 +24,26 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 /// The platform refuses to write. Only Linux writes exports; Windows, macOS,
 /// iOS and Android report the feature unavailable instead of falling back to a
 /// path-based write.
-#[cfg(not(target_os = "linux"))]
 pub(crate) const PLATFORM_UNSUPPORTED: &str = "mail_export_platform_unsupported";
+
+/// Whether this build can write an export at all. `mail.exportEml` consults it
+/// before the account registry, credentials or any adapter call, and the
+/// writer consults it again. It is a function, not a `cfg`, so the refusal is
+/// testable on a supported host.
+pub(crate) fn platform_supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// One committed export: the name that was published, and the object
+/// identities the writer verified. `dev`/`ino` let the desktop host re-check
+/// the very file and directory it wrote instead of trusting a path again.
+pub(crate) struct Written {
+    pub(crate) path: PathBuf,
+    pub(crate) file_dev: u64,
+    pub(crate) file_ino: u64,
+    pub(crate) directory_dev: u64,
+    pub(crate) directory_ino: u64,
+}
 /// The file itself could not be created or written, or the committed path had
 /// no file name. A destination directory that is missing or unsafe is reported
 /// separately, because the user can act on that distinction.
@@ -92,7 +110,7 @@ impl Cancellation {
     }
 }
 
-/// Write `bytes` as a new private file and return its path.
+/// Write `bytes` as a new private file and return its path and identity.
 ///
 /// `downloads` is the platform Downloads folder used when `chosen` is `None`;
 /// it is created on first use. A chosen directory must already exist, and is
@@ -106,7 +124,7 @@ pub(crate) fn write_bytes(
     bytes: &[u8],
     deadline: Instant,
     cancel: &Cancellation,
-) -> Result<PathBuf, &'static str> {
+) -> Result<Written, &'static str> {
     if cancel.is_cancelled() {
         return Err(CANCELLED);
     }
@@ -124,7 +142,7 @@ fn write_platform(
     bytes: &[u8],
     deadline: Instant,
     cancel: &Cancellation,
-) -> Result<PathBuf, &'static str> {
+) -> Result<Written, &'static str> {
     // A chosen folder is opened exactly as named and refused when it is
     // missing or unsafe; only the default Downloads folder may be created.
     let (directory, create) = match chosen {
@@ -147,7 +165,7 @@ fn write_platform(
     _bytes: &[u8],
     _deadline: Instant,
     _cancel: &Cancellation,
-) -> Result<PathBuf, &'static str> {
+) -> Result<Written, &'static str> {
     Err(PLATFORM_UNSUPPORTED)
 }
 
@@ -199,13 +217,16 @@ pub(crate) fn export_filename(suggested: &str) -> String {
     format!("{}.eml", &stem[..end])
 }
 
-/// Create the file exclusively relative to the pinned directory handle, then
-/// validate it and write the bytes. `O_NOFOLLOW` and `O_EXCL` mean a symlink or
-/// an existing name is never followed or replaced; a collision retries the next
-/// numbered name. Both the deadline and the cancellation are rechecked before
-/// every attempt, so a retry cannot outlive the operation or commit after a
-/// disconnect. Nothing is created before the first exclusive create, so a
-/// refusal here leaves no file at all.
+/// Stage the bytes in an unnamed inode of the pinned directory, then publish
+/// them under the first free candidate name without replacing anything.
+///
+/// Nothing is named until the file is validated, written and synced, so a
+/// failure before the link owns no directory entry: the descriptor is simply
+/// dropped and no cleanup path exists to delete a file. `linkat` refuses to
+/// replace, so a name that appears in the meantime is a collision (the next
+/// candidate is tried) and a file substituted at a candidate name is never
+/// removed or overwritten. A retry rechecks the deadline and the cancellation,
+/// so neither can commit a file after the operation ended.
 #[cfg(target_os = "linux")]
 pub(crate) fn write_unique_in(
     directory: &Path,
@@ -214,20 +235,58 @@ pub(crate) fn write_unique_in(
     bytes: &[u8],
     deadline: Instant,
     cancel: &Cancellation,
-) -> Result<PathBuf, &'static str> {
+) -> Result<Written, &'static str> {
     use std::{
         ffi::CString,
         fs::File,
         io::Write,
         os::fd::{AsRawFd, FromRawFd},
+        os::unix::fs::MetadataExt,
     };
+    if cancel.is_cancelled() {
+        return Err(CANCELLED);
+    }
+    if Instant::now() >= deadline {
+        return Err(TIMED_OUT);
+    }
+    let dir_fd = dir.as_raw_fd();
+    // The directory identity is fixed by the open descriptor; capture it before
+    // the link so a metadata failure can never report a file that exists.
+    let dir_meta = dir.metadata().map_err(|_| WRITE_REFUSED)?;
+    let (directory_dev, directory_ino) = (dir_meta.dev(), dir_meta.ino());
+    // O_TMPFILE creates an unnamed regular file in this directory. Without it
+    // there is no private staging step, and this build refuses rather than
+    // writing a name first and cleaning it up after a failure.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(WRITE_REFUSED);
+    }
+    let mut staged = unsafe { File::from_raw_fd(fd) };
+    // Ownership, mode and inherited ACLs describe the inode that receives the
+    // bytes. A staged inode has no directory entry yet, hence no link count.
+    if crate::platform::private_fs::validate_staged_file(&staged).is_err()
+        || staged.write_all(bytes).and_then(|_| staged.sync_all()).is_err()
+    {
+        return Err(WRITE_REFUSED);
+    }
+    let meta = staged.metadata().map_err(|_| WRITE_REFUSED)?;
+    let (file_dev, file_ino) = (meta.dev(), meta.ino());
     let path = Path::new(filename);
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let suffix = path
         .extension()
         .map(|s| format!(".{}", s.to_string_lossy()))
         .unwrap_or_default();
-    let dir_fd = dir.as_raw_fd();
+    // The unnamed inode is published through its own descriptor, never by
+    // resolving a path again.
+    let source = CString::new(format!("/proc/self/fd/{fd}")).map_err(|_| WRITE_REFUSED)?;
     for n in 1..1000 {
         if cancel.is_cancelled() {
             return Err(CANCELLED);
@@ -243,29 +302,26 @@ pub(crate) fn write_unique_in(
         let Ok(cname) = CString::new(candidate.as_bytes()) else {
             continue;
         };
-        // SAFETY: a single NUL-terminated component with no separator, opened
-        // relative to an already validated directory descriptor.
-        let fd = unsafe {
-            libc::openat(
+        // SAFETY: both arguments are single NUL-terminated components; the
+        // source follows the staged descriptor and the destination is relative
+        // to an already validated directory descriptor.
+        let linked = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                source.as_ptr(),
                 dir_fd,
                 cname.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
+                libc::AT_SYMLINK_FOLLOW,
             )
         };
-        if fd >= 0 {
-            let mut file = unsafe { File::from_raw_fd(fd) };
-            // The descriptor now owns the name, so ownership, link count, mode
-            // and inherited ACLs describe the file that receives the bytes.
-            if crate::platform::private_fs::validate_private_file(&file).is_err()
-                || file.write_all(bytes).and_then(|_| file.sync_all()).is_err()
-            {
-                // SAFETY: this call created the name and still holds its
-                // descriptor, so the unlink removes exactly what it created.
-                unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
-                return Err(WRITE_REFUSED);
-            }
-            return Ok(directory.join(&candidate));
+        if linked == 0 {
+            return Ok(Written {
+                path: directory.join(&candidate),
+                file_dev,
+                file_ino,
+                directory_dev,
+                directory_ino,
+            });
         }
         if std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists {
             continue;
@@ -450,7 +506,10 @@ pub(crate) trait ExportAdapter: Send + Sync {
 
 /// Save one message. Only Outlook and generic IMAP have a raw-message path, so
 /// any other provider is refused before an account is touched. The result is
-/// `{path, filename, directory, bytes}` for the file that was committed.
+/// `{path, filename, directory, bytes, fileDev, fileIno, directoryDev,
+/// directoryIno}` for the file that was committed; the identities are decimal
+/// strings so a 64-bit inode survives JSON, and they are never shown to the
+/// user.
 pub(crate) async fn export_with(
     request: ExportRequest,
     adapter: &impl ExportAdapter,
@@ -459,6 +518,45 @@ pub(crate) async fn export_with(
     limits: &ExportLimits,
     control: &ExportControl,
 ) -> Result<Value, &'static str> {
+    export_inner(
+        request,
+        adapter,
+        downloads,
+        refusals,
+        limits,
+        control,
+        platform_supported(),
+    )
+    .await
+}
+
+/// The service with an explicit platform verdict, so a test on a supported
+/// host can prove that an unsupported platform refuses before any adapter
+/// call and without creating a file.
+#[cfg(test)]
+pub(crate) async fn export_without_platform(
+    request: ExportRequest,
+    adapter: &impl ExportAdapter,
+    downloads: &Path,
+    refusals: &Value,
+    limits: &ExportLimits,
+    control: &ExportControl,
+) -> Result<Value, &'static str> {
+    export_inner(request, adapter, downloads, refusals, limits, control, false).await
+}
+
+async fn export_inner(
+    request: ExportRequest,
+    adapter: &impl ExportAdapter,
+    downloads: &Path,
+    refusals: &Value,
+    limits: &ExportLimits,
+    control: &ExportControl,
+    platform: bool,
+) -> Result<Value, &'static str> {
+    if !platform {
+        return Err(PLATFORM_UNSUPPORTED);
+    }
     if !matches!(request.account.provider, Provider::Outlook | Provider::Imap) {
         return Err(UNSUPPORTED);
     }
@@ -542,7 +640,7 @@ async fn run_export(
     // worker rather than a Tokio worker. The exclusive create is the commit
     // point: a cancellation or an expired deadline observed before it leaves no
     // file; after it the write completes and success is returned.
-    let path = tokio::task::spawn_blocking(move || {
+    let written = tokio::task::spawn_blocking(move || {
         write_bytes(
             directory.as_deref(),
             &downloads,
@@ -554,16 +652,26 @@ async fn run_export(
     })
     .await
     .map_err(|_| CANCELLED)??;
-    let filename = path
+    let filename = written
+        .path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or(WRITE_REFUSED)?;
-    let directory = path.parent().map(Path::to_path_buf).ok_or(WRITE_REFUSED)?;
+    let directory = written
+        .path
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or(WRITE_REFUSED)?;
     Ok(json!({
-        "path": path,
+        "path": written.path,
         "filename": filename,
         "directory": directory,
         "bytes": byte_count,
+        // The Open-folder path re-checks these instead of trusting the name.
+        "fileDev": written.file_dev.to_string(),
+        "fileIno": written.file_ino.to_string(),
+        "directoryDev": written.directory_dev.to_string(),
+        "directoryIno": written.directory_ino.to_string(),
     }))
 }
 
@@ -575,6 +683,7 @@ fn map_fetch_error(error: &'static str) -> &'static str {
         "mail_export_too_large"
         | "mail_export_message_missing"
         | "mail_export_message_invalid"
+        | "mail_export_message_stale"
         | "mail_export_incomplete"
         | CANCELLED
         | TIMED_OUT => error,

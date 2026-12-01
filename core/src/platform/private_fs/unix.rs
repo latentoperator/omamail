@@ -297,6 +297,23 @@ pub(crate) fn validate_private_file(file: &File) -> Result<()> {
     validate_acl(file, true)
 }
 
+/// Validate an unnamed staged file before its bytes are written. An
+/// `O_TMPFILE` inode has no directory entry yet, so its link count is zero;
+/// publishing it later gives it exactly one. Ownership, mode and inherited
+/// ACLs are checked exactly as for a named file.
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_staged_file(file: &File) -> Result<()> {
+    let metadata = file.metadata().map_err(|_| "cache_unavailable")?;
+    if !metadata.is_file()
+        || metadata.nlink() != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("cache_unsafe_path");
+    }
+    validate_acl(file, true)
+}
+
 pub(crate) fn regular_readonly(dir: &File, name: &str) -> Result<Option<File>> {
     let name = cstr(name.as_ref())?;
     let fd = unsafe {

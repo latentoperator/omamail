@@ -23,19 +23,15 @@ impl crate::mail::export::ExportAdapter for ProviderExport {
         Box::pin(async move {
             let (uid, folder) = crate::providers::imap::message_id(id)?;
             // The token names this fetch in the IMAP cancel registry, so
-            // dropping the export (or a disconnect) stops the socket read.
-            let params = json!({
-                "accountId": account.id,
-                "folder": folder,
-                "uid": uid,
-                "requestToken": request_token,
-                "readOnly": true,
-            });
-            let fetched = imap_call("imap.rawMessage", &params).await?;
-            // The transport reports the literal as base64 so it can cross the
-            // provider's JSON boundary; the export writes those exact octets.
-            let data = fetched["data"].as_str().ok_or("mail_export_incomplete")?;
-            STANDARD.decode(data).map_err(|_| "mail_export_incomplete")
+            // dropping the export (or a disconnect) stops the socket read. The
+            // retrieval is a typed Rust call: raw bytes never cross JSON-RPC.
+            crate::providers::imap::fetch_for_export(
+                &account.id,
+                uid as u64,
+                &folder,
+                request_token,
+            )
+            .await
         })
     }
 }
@@ -447,6 +443,12 @@ impl Session {
                 .await
             }
             "mail.exportEml" => {
+                // A platform that cannot write refuses before the account
+                // registry, credentials or any adapter work, so it reports the
+                // platform error even when the mailbox is offline.
+                if !crate::mail::export::platform_supported() {
+                    return Err(crate::mail::export::PLATFORM_UNSUPPORTED);
+                }
                 let request = ExportRequest::try_from(params)?;
                 let refusals = crate::account::refusals_readonly(&request.account.id)?;
                 let downloads = match &request.directory {

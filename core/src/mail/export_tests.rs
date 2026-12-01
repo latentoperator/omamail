@@ -1,6 +1,6 @@
 use super::export::{
-    Cancellation, ExportAdapter, ExportControl, ExportLimits, MAX_BYTES, export_filename,
-    export_with, write_bytes, write_unique_in,
+    Cancellation, ExportAdapter, ExportControl, ExportLimits, MAX_BYTES, Written, export_filename,
+    export_with, export_without_platform, write_bytes, write_unique_in,
 };
 use super::tests::{account_fixture, fixture_tree, isolated};
 use super::{Account, ExportRequest, Provider};
@@ -56,7 +56,7 @@ fn write_to(
     downloads: &Path,
     name: &str,
     bytes: &[u8],
-) -> Result<PathBuf, &'static str> {
+) -> Result<Written, &'static str> {
     write_bytes(
         directory,
         downloads,
@@ -208,11 +208,11 @@ fn duplicate_names_never_overwrite() {
     let dir = scratch("dup");
     let first = write_to(Some(&dir), &dir, "note.eml", b"one").unwrap();
     let second = write_to(Some(&dir), &dir, "note.eml", b"two").unwrap();
-    assert_eq!(first.file_name().unwrap(), "note.eml");
-    assert_eq!(second.file_name().unwrap(), "note (2).eml");
-    assert_eq!(fs::read(&first).unwrap(), b"one");
-    assert_eq!(fs::read(&second).unwrap(), b"two");
-    assert_eq!(mode(&first), 0o600);
+    assert_eq!(first.path.file_name().unwrap(), "note.eml");
+    assert_eq!(second.path.file_name().unwrap(), "note (2).eml");
+    assert_eq!(fs::read(&first.path).unwrap(), b"one");
+    assert_eq!(fs::read(&second.path).unwrap(), b"two");
+    assert_eq!(mode(&first.path), 0o600);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -223,13 +223,13 @@ fn a_symlink_target_is_never_followed_and_permits_are_private() {
     fs::write(&victim, b"keep").unwrap();
     std::os::unix::fs::symlink(&victim, dir.join("note.eml")).unwrap();
     let saved = write_to(Some(&dir), &dir, "note.eml", b"payload").unwrap();
-    assert_eq!(saved.file_name().unwrap(), "note (2).eml");
+    assert_eq!(saved.path.file_name().unwrap(), "note (2).eml");
     assert_eq!(
         fs::read(&victim).unwrap(),
         b"keep",
         "the link target is intact"
     );
-    assert_eq!(mode(&saved), 0o600);
+    assert_eq!(mode(&saved.path), 0o600);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -283,8 +283,8 @@ fn a_chosen_folder_is_written_to_but_never_created() {
     fs::create_dir(&chosen).unwrap();
     let unused = dir.join("Downloads");
     let saved = write_to(Some(&chosen), &unused, "Project update", b"body").unwrap();
-    assert_eq!(saved, chosen.join("Project update.eml"));
-    assert_eq!(fs::read(&saved).unwrap(), b"body");
+    assert_eq!(saved.path, chosen.join("Project update.eml"));
+    assert_eq!(fs::read(&saved.path).unwrap(), b"body");
     assert!(
         !unused.exists(),
         "a chosen folder is used instead of Downloads"
@@ -299,7 +299,7 @@ fn a_chosen_folder_is_written_to_but_never_created() {
 
     let saved = write_to(None, &unused, "Project update", b"body").unwrap();
     assert_eq!(
-        saved,
+        saved.path,
         unused.join("Project update.eml"),
         "Downloads is created on first use"
     );
@@ -315,9 +315,9 @@ fn committed_bytes_are_exactly_the_input() {
         b"Subject: hi\r\nContent-Type: multipart/mixed\r\n\r\nbody \xc3\xa9\r\n\x00\x01\x80\xff"
             .to_vec();
     let saved = write_to(None, &downloads, "Subject: hi", &bytes).unwrap();
-    assert_eq!(saved, downloads.join("Subject_ hi.eml"));
-    assert_eq!(fs::read(&saved).unwrap(), bytes);
-    assert_eq!(mode(&saved), 0o600);
+    assert_eq!(saved.path, downloads.join("Subject_ hi.eml"));
+    assert_eq!(fs::read(&saved.path).unwrap(), bytes);
+    assert_eq!(mode(&saved.path), 0o600);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -949,5 +949,104 @@ async fn a_destination_that_cannot_be_named_is_refused_before_the_fetch() {
     );
     assert_eq!(adapter.calls(), 0, "no fetch is attempted");
     assert!(fs::read_dir(&downloads).unwrap().next().is_none());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A failure after staging must not touch any name. Every candidate is
+/// occupied by a file that is not ours, so publishing cannot succeed; the
+/// staged inode is dropped unnamed and every existing file keeps its bytes.
+#[test]
+fn a_failed_publish_never_removes_a_replaced_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("replace");
+    let anchored = crate::platform::private_fs::directories(&dir, &[], true)
+        .unwrap()
+        .unwrap();
+    // The first candidate is a different file; fill the rest so the writer
+    // exhausts its collision retries instead of publishing elsewhere.
+    fs::write(dir.join("note.eml"), b"not ours").unwrap();
+    for n in 2..1000 {
+        fs::write(dir.join(format!("note ({n}).eml")), b"not ours").unwrap();
+    }
+    let result = write_unique_in(
+        &dir,
+        &anchored,
+        "note.eml",
+        b"payload",
+        future(),
+        &Cancellation::default(),
+    );
+    assert_eq!(result, Err("mail_export_write_failed"));
+    assert_eq!(
+        fs::read(dir.join("note.eml")).unwrap(),
+        b"not ours",
+        "the substituted file survives byte-for-byte"
+    );
+    assert_eq!(
+        fs::read_dir(&dir).unwrap().count(),
+        999,
+        "no staged or retried name was created or removed"
+    );
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The result carries the identities the writer verified, so the desktop host
+/// can re-check the very object it wrote instead of resolving the path again.
+#[tokio::test]
+async fn a_committed_export_reports_the_verified_identities() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = scratch("service-identity");
+    let bytes = b"Subject: hi\r\n\r\nbody";
+    let result = export(&Fake::ok(bytes), request(), &dir, &Value::Null)
+        .await
+        .unwrap();
+    let path = PathBuf::from(result["path"].as_str().unwrap());
+    let file = fs::metadata(&path).unwrap();
+    assert_eq!(
+        file.dev().to_string(),
+        result["fileDev"].as_str().unwrap()
+    );
+    assert_eq!(
+        file.ino().to_string(),
+        result["fileIno"].as_str().unwrap()
+    );
+    let directory = fs::metadata(&dir).unwrap();
+    assert_eq!(
+        directory.dev().to_string(),
+        result["directoryDev"].as_str().unwrap()
+    );
+    assert_eq!(
+        directory.ino().to_string(),
+        result["directoryIno"].as_str().unwrap()
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(mode(&path), 0o600);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// An unsupported platform refuses before any adapter call, so it reports the
+/// platform error and creates nothing even when the mailbox is unreachable.
+#[tokio::test]
+async fn an_unsupported_platform_refuses_before_any_fetch() {
+    let dir = scratch("service-platform");
+    let adapter = Fake::ok(b"body");
+    assert_eq!(
+        export_without_platform(
+            request(),
+            &adapter,
+            &dir,
+            &Value::Null,
+            &ExportLimits::new(),
+            &ExportControl::new(),
+        )
+        .await,
+        Err("mail_export_platform_unsupported")
+    );
+    assert_eq!(adapter.calls(), 0, "an unsupported platform contacts nobody");
+    assert!(
+        fs::read_dir(&dir).unwrap().next().is_none(),
+        "an unsupported platform creates no file"
+    );
     fs::remove_dir_all(dir).unwrap();
 }

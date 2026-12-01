@@ -47,10 +47,10 @@ pub(super) async fn cancel(p: &Value) -> Result<Value> {
     entry.notify.notify_waiters();
     Ok(json!({"cancelled":true}))
 }
-pub(super) async fn run(
+pub(super) async fn run<T>(
     p: &Value,
-    future: impl std::future::Future<Output = Result<Value>>,
-) -> Result<Value> {
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
     let Some(key) = key(p)? else {
         return future.await;
     };
