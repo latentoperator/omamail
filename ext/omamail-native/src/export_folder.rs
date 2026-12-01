@@ -29,7 +29,7 @@ use std::{
     collections::VecDeque,
     ffi::{CString, OsStr, OsString},
     os::fd::{AsRawFd, OwnedFd},
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 use nsh_core::file_dialog::OpenDialog;
@@ -150,10 +150,21 @@ struct Pinned {
     dir: OwnedFd,
 }
 
-/// The exports this process pinned, oldest first.
+/// One export's pinned references, shared: a check keeps them alive after it
+/// stops holding the registry lock, and past the pin being evicted.
 #[cfg(target_os = "linux")]
-fn registry() -> MutexGuard<'static, VecDeque<(String, Pinned)>> {
-    static PINS: OnceLock<Mutex<VecDeque<(String, Pinned)>>> = OnceLock::new();
+type Shared = Arc<Pinned>;
+
+/// The exports this process pinned, oldest first, by token.
+#[cfg(target_os = "linux")]
+type Pins = VecDeque<(String, Shared)>;
+
+/// The pin registry. A selected pin is cloned out by shared ownership, so the
+/// filesystem checks that follow never hold this process-wide lock: a slow
+/// mount delays its own open, not an unrelated export's handoff.
+#[cfg(target_os = "linux")]
+fn registry() -> MutexGuard<'static, Pins> {
+    static PINS: OnceLock<Mutex<Pins>> = OnceLock::new();
     PINS.get_or_init(|| Mutex::new(VecDeque::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -170,12 +181,12 @@ pub(crate) fn publish(token: &str, directory: &Path, name: &OsStr, file: OwnedFd
     }
     pins.push_back((
         token.to_owned(),
-        Pinned {
+        Arc::new(Pinned {
             directory: directory.to_path_buf(),
             name: name.to_os_string(),
             file,
             dir,
-        },
+        }),
     ));
 }
 
@@ -206,13 +217,21 @@ fn identity_of(stat: &libc::stat) -> (u64, u64) {
 /// handle and compared with the pinned directory, and the file looked up by
 /// name through that handle and compared with the pinned file. A pin is the
 /// live reference, so a recycled inode cannot satisfy it.
+///
+/// The registry lock is released as soon as the pin is selected: the checks
+/// below reach the filesystem, and a slow mount must not also delay an
+/// unrelated export's handoff. The cloned pin keeps its descriptors, and
+/// therefore the inode, alive for the whole check even if it is evicted.
 #[cfg(target_os = "linux")]
 fn verify_pinned(token: &str) -> Result<PathBuf, &'static str> {
     use std::os::unix::ffi::OsStrExt;
 
-    let pins = registry();
-    let Some((_, pin)) = pins.iter().rev().find(|(name, _)| name == token) else {
-        return Err(REFUSED);
+    let pin = {
+        let pins = registry();
+        let Some((_, pin)) = pins.iter().rev().find(|(name, _)| name == token) else {
+            return Err(REFUSED);
+        };
+        Arc::clone(pin)
     };
     // The recorded directory path, opened as the directory itself, never a
     // link that takes its name.
@@ -374,7 +393,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     mod linux {
-        use super::super::{REMEMBERED, open_recorded, publish, registry};
+        use super::super::{REMEMBERED, install, open_recorded, publish, registry};
         use std::{
             fs,
             io::Write,
@@ -468,6 +487,45 @@ mod tests {
             let (result, started) = try_open("untouched");
             assert_eq!(result, Ok(dir.clone()));
             assert_eq!(started, vec![dir.clone()]);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// The whole handoff, from the writer's reply to this module's check:
+        /// the core writer stages, pins and publishes a file and reports a
+        /// token, the sink startup registers hands the live references to this
+        /// registry, and that token opens exactly the folder that was
+        /// published. The writer's suite checks the token it reports and this
+        /// suite checks a pin it built itself, so a break in the handoff
+        /// between them would fail neither.
+        #[test]
+        fn a_token_from_the_writer_opens_the_folder_it_published() {
+            let _pins = pins();
+            let dir = scratch("writer-handoff");
+            // Register the registry as the process's sink, as startup does.
+            install();
+            let bytes = b"From: sender@example.com\r\nSubject: handoff\r\n\r\nbody";
+            let token = omamail::mail::write_export_for_test(&dir, "handoff.eml", bytes).unwrap();
+            assert_eq!(
+                fs::read(dir.join("handoff.eml")).unwrap(),
+                bytes,
+                "the writer published the bytes it reported"
+            );
+            let (result, started) = try_open(&token);
+            assert_eq!(result, Ok(dir.clone()), "the writer's token opens");
+            assert_eq!(started, vec![dir.clone()]);
+            // A token one digit away is not this export's: the registry, not
+            // the token's shape, is what opens a folder.
+            let mut neighbour = token.clone();
+            neighbour.replace_range(
+                0..1,
+                match token.starts_with('0') {
+                    true => "1",
+                    false => "0",
+                },
+            );
+            let (result, started) = try_open(&neighbour);
+            assert_eq!(result, Err("export_refused"));
+            assert!(started.is_empty(), "an unregistered token opened a folder");
             fs::remove_dir_all(dir).unwrap();
         }
 
