@@ -75,8 +75,8 @@ function confirmLink(target: string): Promise<boolean> {
  * bytes) is E5's, and it also asks nothing of the backend.
  */
 export function saveOpenMessage(chooseFolder: boolean): void {
-  const at = reader.exportTarget();
-  if (!at) return;
+  const at = reader.owner();
+  if (at.accountId === "" || at.sourceId === "") return;
   if (!exportPlatformWritable()) {
     refuseExportPlatform();
     return;

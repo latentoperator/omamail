@@ -73,7 +73,7 @@ export function Shell(props: ShellProps) {
   // context, so a reader left mounted behind the list (the split view) cannot
   // answer the key with the message the person has gone back from.
   registerCommand("saveAsEml", () => {
-    if (keyContext() === "reader") {
+    if (keyContext() !== "never") {
       saveOpenMessage(false);
       return;
     }
